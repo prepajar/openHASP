@@ -1,8 +1,7 @@
-
 // =====================================================================
-// my_custom.cpp - Lecture du capteur température/humidité SHT20 embarqué
-// sur le panneau ZX3D95CE01S-TR-4848 (Panlee), intégrée dans openHASP via
-// son mécanisme officiel de code personnalisé (HASP_USE_CUSTOM).
+// my_custom.cpp - Code personnalisé du panneau ZX3D95CE01S-TR-4848
+// (Panlee), intégré dans openHASP via son mécanisme officiel de code
+// personnalisé (HASP_USE_CUSTOM).
 //
 // HISTORIQUE DU PROJET (pour mémoire) :
 // Ce fichier contenait auparavant un pont Modbus RTU vers la carte de
@@ -14,44 +13,31 @@
 // électrique n'a jamais pu être confirmé en sortie du panneau malgré
 // plusieurs hypothèses de GPIO testées. Le projet est passé à un pilotage
 // DIY des actionneurs (moteur ventilateur + moteur pas à pas) par un ESP
-// secondaire, indépendant du panneau. Tout le code Modbus a été retiré
-// d'ici - ce fichier ne gère plus que l'affichage local temp/humidité,
-// et depuis v22, le lien CAN (TWAI) vers cet ESP32 secondaire.
+// secondaire, indépendant du panneau, d'abord relié par CAN (TWAI) puis
+// par ESP-NOW (v35, le CAN ayant lui aussi été abandonné après plusieurs
+// semaines de diagnostic infructueux malgré 2 remplacements de
+// transceiver SN65HVD230).
 //
-// SOURCE DE CETTE IMPLÉMENTATION :
-// Le fabricant du panneau fournit un firmware de démo distinct (ESP-IDF +
-// QMSD UI, PAS openHASP) qui lit un capteur SHT20 (I2C, adresse 0x40) sur
-// le MÊME bus I2C que le contrôleur tactile FT6336U déjà utilisé par
-// openHASP (SDA=GPIO15, SCL=GPIO6 - cf board.h officiel). Cette
-// implémentation reprend exactement ce câblage/protocole (voir
-// TR/main/sht20_bee.c du firmware de démo fabricant), portée sur la
-// librairie Arduino Wire pour s'intégrer à openHASP.
-//
-// IMPORTANT - à vérifier par l'utilisateur :
-// Le firmware de démo du fabricant fait lui-même un scan I2C au boot et
-// n'active la lecture SHT20 que si l'adresse 0x40 répond ("设备存在" /
-// "device present" dans leurs logs) - sous-entendu : la puce SHT20 n'est
-// peut-être pas montée sur toutes les variantes de ce panneau (le zip
-// fabricant s'appelle explicitement "...带温湿度源码" = "...AVEC capteur
-// temp/humidité", ce qui suggère une variante spécifique). Ce fichier fait
-// la même vérification au démarrage (custom_setup()) et se met en état
-// "capteur absent" proprement si l'adresse 0x40 ne répond pas, plutôt que
-// de bloquer. Si "SHT20 non détecté" apparaît dans les logs, vérifier
-// physiquement la présence d'un petit composant (SOIC/DFN) à proximité du
-// connecteur tactile, ou confirmer via un scan I2C manuel.
-//
-// PROTOCOLE SHT20 (repris du firmware fabricant, cf sht20_bee.c) :
-//   Écrire 0xF3 (mesure T, mode "no hold") puis attendre ~85ms puis lire
-//   3 octets (MSB, LSB, CRC - CRC non vérifié ici, comme dans le code
-//   fabricant d'origine).
-//   Écrire 0xF5 (mesure RH, mode "no hold") puis attendre ~29ms puis lire
-//   3 octets de la même façon.
-//   T(°C)  = 175.72 * raw16/65536 - 46.85   (raw16 = MSB<<8 | (LSB & 0xFC))
-//   RH(%)  = 125.0  * raw16/65536 - 6.0
+// v37 - RETRAIT DU CAPTEUR SHT20 INTERNE (décision explicite de
+// l'utilisatrice) : ce fichier lisait depuis le début du projet un capteur
+// SHT20 (I2C, adresse 0x40) partageant le bus du contrôleur tactile
+// FT6336U (SDA=GPIO15, SCL=GPIO6), avec le câblage/protocole du firmware
+// de démo du fabricant (TR/main/sht20_bee.c). Ce capteur s'est révélé
+// inexploitable sur la durée : il est sur le même PCB que le
+// rétroéclairage/ESP32/WiFi et dérive par auto-échauffement bien au-delà
+// de ce qui est acceptable pour une régulation (observé en pratique :
+// 19.5°C au démarrage jusqu'à 30°C+ après plusieurs minutes d'écran
+// allumé, cf ESPlogs 9/10/11 et confirmation terrain ultérieure - la
+// dérive suit visiblement l'état veille/éveil de l'écran). Tout le driver
+// SHT20 (sondage I2C, machine à états non bloquante, CRC, filtres
+// anti-saut) a été retiré. La température/humidité ambiante affichée ici
+// vient maintenant EXCLUSIVEMENT de la sonde déportée (ESP8266 D1 mini +
+// SHT31, voir struct EspNowAmbiance plus bas) - capteur physiquement isolé
+// du rétroéclairage, conçu dès le départ pour remplacer le SHT20 sur ce
+// rôle précis.
 // =====================================================================
 
 #include "my_custom.h"
-#include <Wire.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_now.h>
@@ -70,7 +56,7 @@
 // doute pour tous les tests futurs : le firmware réellement actif s'annonce
 // lui-même dès le boot, indépendamment de ce qu'on CROIT avoir flashé.
 static const char* FIRMWARE_VERSION =
-    "v36 (ESP-NOW : ajout sonde ambiance deportee D1 mini/SHT31, type=2, affichage p1b20/p1b21 provisoires)";
+    "v37 (SHT20 interne retire - trop de derive thermique - p1b2/p1b3 utilisent la sonde ambiance deportee D1 mini/SHT31)";
 
 // MODE SIMULATION - premier test du "skin" openHASP sur le vrai panneau,
 // sans ESP32 secondaire ni liaison CAN branchés. Température/humidité
@@ -83,11 +69,10 @@ static const char* FIRMWARE_VERSION =
 #define SIMULATION_MODE 1
 
 // --- Adressage des objets du dashboard (pages.jsonl livré à part) ---
-// Page 1 : p1b2=humidité, p1b3=température, p1b5=consigne, p1b9=vitesse
-// affichée, p1b11=programme/position affiché(e), p1b13=bouton "Regl." (page 3).
-// p1b20/p1b21 (v36, PROVISOIRES) = température/humidité ambiance (sonde
-// déportée D1 mini + SHT31, reçue par ESP-NOW type=2) - à remplacer par les
-// vrais id libres de ton pages.jsonl si ce ne sont pas ceux-là.
+// Page 1 : p1b2=humidité, p1b3=température (v37 : sonde ambiance déportée
+// D1 mini/SHT31, reçue par ESP-NOW type=2 - plus le SHT20 interne, retiré),
+// p1b5=consigne, p1b9=vitesse affichée, p1b11=programme/position
+// affiché(e), p1b13=bouton "Regl." (page 3).
 // Page 2 : confirmation réinitialisation WiFi.
 // Page 3 : p3b3=sélecteur vitesse Auto/Manuel, p3b5=valeur vitesse manuelle,
 // p3b6/p3b7=boutons -/+ vitesse manuelle, p3b9=sélecteur volet Auto/Fixe/Swing.
@@ -119,315 +104,6 @@ static float   g_sim_vitesse = 0.0f;
 static uint8_t g_sim_prog_index = 0;
 static const char* SIM_PROGRAMMES[] = { "Horizontal", "Oscillant", "Vertical" };
 static const uint8_t SIM_PROGRAMMES_COUNT = 3;
-
-// --- Configuration I2C (identique au bus tactile FT6336U déjà initialisé
-// par le driver tactile officiel d'openHASP - on réutilise le même bus,
-// pas de nouveau câblage nécessaire) ---
-//
-// v9 - VITESSE I2C RÉDUITE 400kHz -> 100kHz (ESPlogs 18/19/21) :
-// Après avoir écarté l'alimentation comme cause unique (ESPlogs 18 : SHT20
-// toujours ~21% de réussite même avec une alimentation externe distincte de
-// l'Arduino Uno, alors que les crashs/brownouts eux avaient bien disparu),
-// le message d'échec systématique "le capteur ne répond plus" (absence de
-// réponse/timeout I2C, pas une donnée corrompue-mais-lue comme les CRC
-// invalides vus avant) pointe vers un problème de signal sur le bus plutôt
-// que d'alimentation pure. 400kHz est nettement plus exigeant en qualité de
-// signal (temps de montée, pull-ups) que 100kHz pour un câblage/des
-// composants qui ne sont peut-être pas garantis pour le "Fast Mode" I2C.
-// Test à faible risque : ce Wire.begin() est déjà rappelé une seconde fois
-// ici après l'init du driver tactile FT6336U (même bus physique partagé,
-// cf commentaire ci-dessus) - le rebaisser à 100kHz ralentit donc aussi les
-// transactions tactiles, mais 100kHz reste largement suffisant pour du
-// tactile (bien plus lent que le taux de rafraîchissement de l'écran).
-static const int SHT20_SDA_PIN   = 15;
-static const int SHT20_SCL_PIN   = 6;
-static const uint32_t I2C_FREQ   = 100000;
-static const uint8_t  SHT20_ADDR = 0x40;
-
-static const uint8_t SHT20_CMD_TEMP_NOHOLD = 0xF3;
-static const uint8_t SHT20_CMD_HUM_NOHOLD  = 0xF5;
-
-// Correction d'auto-échauffement : le capteur est sur le même PCB que le
-// rétroéclairage/ESP32/WiFi, il lit donc plus chaud que l'air ambiant une
-// fois le panneau chaud (observé sur ESPlogs 9 ET reconfirmé sur ESPlogs
-// 10/11 : dérive continue de 33.3°C à 34.7°C+ en quelques minutes, et
-// l'utilisateur confirme que la valeur affichée est trop élevée par rapport
-// à la réalité). À calibrer : une fois le panneau stabilisé (15-20 min),
-// comparer avec un thermomètre de référence et ajuster cette constante
-// (ex. si le capteur affiche 31.5°C pour une vraie ambiante à 29.0°C,
-// mettre -2.5f). Laissé à 0 tant que la mesure de référence n'est pas faite -
-// calibration reportée volontairement à plus tard (confirmé par l'utilisateur).
-static const float TEMP_CALIBRATION_OFFSET = 0.0f;
-
-// --- État courant (mis à jour périodiquement) ---
-// v13 : plus de tâche de fond séparée (voir plus bas) - tout tourne dans le
-// même contexte que le reste d'openHASP (custom_loop()), donc plus besoin de
-// spinlock/mutex pour protéger ces variables : un seul "fil d'exécution" y
-// touche jamais concurremment.
-static float g_temperature   = NAN;
-static float g_humidite      = NAN;
-static bool  g_sht20_present = false;
-
-// =====================================================================
-// Driver SHT20 minimal (I2C via Wire, mode "no hold" avec délai fixe -
-// évite de dépendre du clock-stretching matériel pour le mode "hold")
-// =====================================================================
-
-// Vérifie la présence du capteur à l'adresse 0x40 (simple ACK I2C).
-static bool sht20_probe() {
-    Wire.beginTransmission(SHT20_ADDR);
-    return (Wire.endTransmission() == 0);
-}
-
-// CRC8 Sensirion (poly 0x31, init 0x00) - vérifie l'intégrité des 2 octets
-// de donnée reçus contre le 3e octet renvoyé par le capteur. Rejette les
-// lectures corrompues par un glitch I2C plutôt que de les afficher.
-static uint8_t sht20_crc8(uint8_t msb, uint8_t lsb) {
-    uint8_t data[2] = { msb, lsb };
-    uint8_t crc = 0x00;
-    for (uint8_t b = 0; b < 2; b++) {
-        crc ^= data[b];
-        for (uint8_t i = 0; i < 8; i++) {
-            crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x31) : (uint8_t)(crc << 1);
-        }
-    }
-    return crc;
-}
-
-// v13 : sht20_read_raw() (bloquante, avec delay() interne) a été scindée en
-// deux étapes séparées - envoyer la commande, puis (après un délai géré par
-// la machine à états de custom_loop(), SANS bloquer) lire le résultat - pour
-// permettre une lecture SHT20 non bloquante. Voir le commentaire complet
-// au-dessus de custom_loop() plus bas pour le contexte de ce changement.
-
-// Étape 1 : envoie la commande de mesure ("no hold"). Retourne true si le
-// capteur a accusé réception (ACK I2C sur l'adresse + la commande).
-static bool sht20_send_cmd(uint8_t cmd) {
-    Wire.beginTransmission(SHT20_ADDR);
-    Wire.write(cmd);
-    return (Wire.endTransmission() == 0);
-}
-
-// Étape 2 : à appeler après le délai de conversion requis (85ms température /
-// 29ms humidité) - lit les 3 octets de résultat (MSB, LSB, CRC) et vérifie
-// le CRC. Retourne true si succès (3 octets reçus ET CRC valide).
-static bool sht20_read_result(uint16_t& raw_out) {
-    uint8_t received = Wire.requestFrom((int)SHT20_ADDR, 3);
-    if (received < 3) {
-        // v16 : vide le buffer I2C des octets partiels éventuellement reçus,
-        // pour ne pas les laisser traîner et fausser la transaction suivante
-        // (idée reprise d'une implémentation alternative soumise par l'utilisateur).
-        while (Wire.available()) (void)Wire.read();
-        return false; // pas assez d'octets reçus (CRC inclus)
-    }
-
-    uint8_t msb = Wire.read();
-    uint8_t lsb = Wire.read();
-    uint8_t crc = Wire.read();
-
-    if (sht20_crc8(msb, lsb) != crc) {
-        Serial.println(F("[SHT20] CRC invalide - lecture ignorée (glitch I2C)"));
-        return false;
-    }
-
-    raw_out = ((uint16_t)msb << 8) | (lsb & 0xFC); // 2 bits de statut à ignorer
-    return true;
-}
-
-// v16 - MARGE SUR LES DÉLAIS DE CONVERSION (idée reprise d'une implémentation
-// alternative soumise par l'utilisateur) : le datasheet SHT20 donne 85ms/29ms
-// comme les délais de conversion MAX, sans marge. Depuis v3, on attendait
-// exactement ce minimum (marge zéro) - piste de marge de sécurité identifiée
-// dès le début du projet mais jamais appliquée jusqu'ici. +5-6ms négligeable
-// sur un cycle de 5s, mais réduit le risque de lire une conversion pas tout à
-// fait terminée (source possible d'une partie des échecs "le capteur ne
-// répond plus").
-static const uint32_t SHT20_TEMP_WAIT_MS = 90; // >= 85ms datasheet + marge
-static const uint32_t SHT20_HUM_WAIT_MS  = 35; // >= 29ms datasheet + marge
-
-// Filtre anti-saut : rejette une valeur qui varierait de façon aberrante
-// par rapport à la dernière lecture valide (cycle de 5s) - sert surtout à
-// filtrer un résidu de glitch non détecté par le CRC (une lecture isolée
-// bizarre au milieu de lectures normales).
-//
-// v14 - GRÂCE APRÈS REJETS CONSÉCUTIFS (ESPlogs 27) : un vrai événement
-// physique rapide (ex. souffle directement sur le capteur, confirmé par
-// l'utilisateur) peut dépasser ce seuil sur PLUSIEURS lectures d'affilée,
-// pas juste une seule. Avant v14, la référence restait figée sur l'ancienne
-// valeur tant qu'aucune lecture ne repassait sous le seuil - jusqu'à 10-15s
-// de blocage observés sur ESPlogs 27 pendant que la vraie valeur redescendait
-// progressivement. Fix : un compteur de rejets consécutifs par grandeur
-// (température/humidité) - après MAX_CONSECUTIVE_REJECTS rejets d'affilée,
-// la lecture est acceptée telle quelle (probable vrai changement plutôt
-// qu'un glitch isolé) et sert de nouvelle référence. Un glitch ponctuel
-// (1 seule lecture aberrante) reste filtré comme avant.
-static const float   MAX_DELTA_TEMP = 3.0f;  // °C entre 2 lectures consécutives
-static const float   MAX_DELTA_HUM  = 10.0f; // %RH entre 2 lectures consécutives
-static const uint8_t MAX_CONSECUTIVE_REJECTS = 2; // rejets tolérés avant d'accepter quand même
-static uint8_t g_temp_reject_count = 0;
-static uint8_t g_hum_reject_count  = 0;
-
-// =====================================================================
-// v13 - LECTURE SHT20 NON BLOQUANTE DANS custom_loop() (remplace la tâche
-// FreeRTOS séparée des versions précédentes)
-//
-// HISTORIQUE (pour mémoire) : v4 avait déporté la lecture SHT20 (bloquante,
-// ~114ms/cycle à cause des delay() de conversion) dans sa propre tâche
-// FreeRTOS, pour ne jamais bloquer la boucle principale qui gère aussi
-// l'écran/le tactile. RETOUR TERRAIN (ESPlogs 13) : une tentative ultérieure
-// (v7) d'appeler update_dashboard_labels() depuis custom_loop() en plus de
-// cette tâche a coïncidé avec des redémarrages en boucle (panics "Guru
-// Meditation") - changement annulé (v8), cause exacte jamais formellement
-// identifiée (pas de fichier .elf/.map pour décoder le backtrace).
-//
-// RÉVISION D'ARCHITECTURE (v13, suite à une suggestion externe pertinente
-// de l'utilisateur) : la tâche FreeRTOS séparée pose un problème de fond que
-// je n'avais pas assez pris en compte - elle touche `Wire` (le bus I2C)
-// depuis un CONTEXTE D'EXÉCUTION DIFFÉRENT de celui du driver tactile
-// FT6336U, qui partage EXACTEMENT le même bus physique (SDA=15/SCL=6) mais
-// est piloté depuis la boucle principale d'openHASP. Sans aucune
-// synchronisation entre les deux, un accès concurrent aux mêmes registres
-// matériels I2C peut corrompre l'une ou l'autre transaction - hypothèse
-// cohérente avec à la fois les échecs de lecture SHT20 chroniques ET les
-// événements tactiles parasites observés (rebond du bouton "+", ESPlogs
-// 22/23). Fix : suppression complète de `sht20_task()` et de son
-// xTaskCreate() - la lecture SHT20 est maintenant une machine à états NON
-// BLOQUANTE, avancée à chaque appel de custom_loop() (donc dans le MÊME
-// contexte d'exécution que le reste d'openHASP, plus de contexte concurrent
-// séparé touchant le bus I2C).
-//
-// ATTENTION - pour ne PAS reproduire le crash de v7 : cette machine à états
-// mémorise seulement les valeurs (g_temperature/g_humidite) dans
-// custom_loop() - elle n'appelle JAMAIS dispatch_text_line()/
-// update_dashboard_labels() depuis custom_loop(). L'affichage continue à
-// être poussé UNIQUEMENT par custom_every_5seconds() comme depuis v8, sur
-// son tic habituel - seul l'accès I2C lui-même devient non bloquant/
-// partagé-context-safe, le comportement d'affichage ne change pas.
-// =====================================================================
-enum Sht20State : uint8_t { SHT20_ST_IDLE = 0, SHT20_ST_TEMP_WAIT, SHT20_ST_HUM_WAIT };
-static Sht20State g_sht20_state    = SHT20_ST_IDLE;
-static uint32_t   g_sht20_next_ms  = 0;     // prochain instant où agir (millis())
-static bool       g_sht20_ok_t     = false; // résultat température de ce cycle
-static float      g_sht20_pending_t = NAN;  // température mesurée, en attente de l'humidité
-
-// Termine un cycle en échec : force un nouveau probe complet au prochain
-// tour, retente vite (1s) plutôt que d'attendre le cycle normal de 5s.
-static void sht20_fail_cycle(bool ok_t, bool ok_h, uint32_t now) {
-    Serial.printf("[SHT20] Lecture échouée (temp=%s, hum=%s) - le capteur ne répond plus\n",
-                  ok_t ? "OK" : "ECHEC", ok_h ? "OK" : "ECHEC");
-    g_sht20_present = false;
-    g_sht20_state    = SHT20_ST_IDLE;
-    g_sht20_next_ms  = now + 1000;
-}
-
-// Avance la machine à états SHT20 d'un pas si c'est l'heure. Appelée depuis
-// custom_loop() à chaque itération - ne bloque jamais (pas de delay()).
-static void sht20_state_machine_tick() {
-    uint32_t now = millis();
-    if ((int32_t)(now - g_sht20_next_ms) < 0) return; // pas encore l'heure
-
-    switch (g_sht20_state) {
-        case SHT20_ST_IDLE: {
-            if (!g_sht20_present) {
-                bool present = sht20_probe();
-                g_sht20_present = present;
-                if (!present) {
-                    g_temperature = NAN;
-                    g_humidite    = NAN;
-                    g_sht20_next_ms = now + 5000; // pas de capteur : on retente lentement
-                    return;
-                }
-                Serial.println(F("[SHT20] Capteur détecté (nouvelle tentative)"));
-            }
-
-            if (!sht20_send_cmd(SHT20_CMD_TEMP_NOHOLD)) {
-                sht20_fail_cycle(false, false, now);
-                return;
-            }
-            g_sht20_state   = SHT20_ST_TEMP_WAIT;
-            g_sht20_next_ms = now + SHT20_TEMP_WAIT_MS; // délai de conversion température
-            break;
-        }
-
-        case SHT20_ST_TEMP_WAIT: {
-            uint16_t raw;
-            bool ok = sht20_read_result(raw);
-            if (ok) {
-                float t = 175.72f * ((float)raw / 65536.0f) - 46.85f;
-                // v16 : g_temperature stocke la valeur CALIBRÉE (t + offset au
-                // moment du commit, voir plus bas), alors que `t` ici est la
-                // lecture BRUTE de ce cycle - il faut donc retirer l'offset de
-                // la référence avant de comparer, sinon un TEMP_CALIBRATION_OFFSET
-                // non nul créerait un écart artificiel à chaque cycle et
-                // fausserait le filtre anti-saut (idée reprise d'une
-                // implémentation alternative soumise par l'utilisateur ;
-                // sans effet tant que l'offset reste à 0.0f, mais nécessaire
-                // dès que la calibration sera faite).
-                float last_t_raw = isnan(g_temperature) ? NAN : (g_temperature - TEMP_CALIBRATION_OFFSET);
-                bool jump = !isnan(last_t_raw) && fabsf(t - last_t_raw) > MAX_DELTA_TEMP;
-                if (jump && g_temp_reject_count < MAX_CONSECUTIVE_REJECTS) {
-                    g_temp_reject_count++;
-                    Serial.printf("[SHT20] Saut de température aberrant ignoré (%.1f -> %.1f, rejet %u/%u)\n",
-                                  last_t_raw, t, g_temp_reject_count, MAX_CONSECUTIVE_REJECTS);
-                    ok = false;
-                } else {
-                    if (jump) {
-                        Serial.printf("[SHT20] Saut de température accepté après %u rejets consécutifs (%.1f -> %.1f) - probable variation réelle\n",
-                                      g_temp_reject_count, last_t_raw, t);
-                    }
-                    g_temp_reject_count = 0;
-                    g_sht20_pending_t = t;
-                }
-            }
-            g_sht20_ok_t = ok;
-
-            // On tente quand même l'humidité même si la température a échoué
-            // (comportement identique aux versions précédentes - un échec
-            // isolé sur un seul des deux ne veut pas forcément dire que le
-            // capteur ne répond plus du tout).
-            if (!sht20_send_cmd(SHT20_CMD_HUM_NOHOLD)) {
-                sht20_fail_cycle(g_sht20_ok_t, false, now);
-                return;
-            }
-            g_sht20_state   = SHT20_ST_HUM_WAIT;
-            g_sht20_next_ms = now + SHT20_HUM_WAIT_MS; // délai de conversion humidité
-            break;
-        }
-
-        case SHT20_ST_HUM_WAIT: {
-            uint16_t raw;
-            bool ok_h = sht20_read_result(raw);
-            float h = NAN;
-            if (ok_h) {
-                h = 125.0f * ((float)raw / 65536.0f) - 6.0f;
-                bool jump = !isnan(g_humidite) && fabsf(h - g_humidite) > MAX_DELTA_HUM;
-                if (jump && g_hum_reject_count < MAX_CONSECUTIVE_REJECTS) {
-                    g_hum_reject_count++;
-                    Serial.printf("[SHT20] Saut d'humidité aberrant ignoré (%.1f -> %.1f, rejet %u/%u)\n",
-                                  g_humidite, h, g_hum_reject_count, MAX_CONSECUTIVE_REJECTS);
-                    ok_h = false;
-                } else if (jump) {
-                    Serial.printf("[SHT20] Saut d'humidité accepté après %u rejets consécutifs (%.1f -> %.1f) - probable variation réelle\n",
-                                  g_hum_reject_count, g_humidite, h);
-                    g_hum_reject_count = 0;
-                } else {
-                    g_hum_reject_count = 0;
-                }
-            }
-
-            if (g_sht20_ok_t && ok_h) {
-                g_temperature = g_sht20_pending_t + TEMP_CALIBRATION_OFFSET;
-                g_humidite    = h;
-                Serial.printf("[SHT20] Température=%.1f°C  Humidité=%.1f%%\n", g_temperature, g_humidite);
-                g_sht20_state   = SHT20_ST_IDLE;
-                g_sht20_next_ms = now + 5000; // lecture réussie : cadence normale
-            } else {
-                sht20_fail_cycle(g_sht20_ok_t, ok_h, now);
-            }
-            break;
-        }
-    }
-}
 
 // =====================================================================
 // v34 - LIAISON ESP-NOW PANLEE <-> ESP32 SECONDAIRE (remplace le CAN, cf
@@ -710,45 +386,26 @@ static void espnow_tick() {
 static void update_dashboard_labels() {
     char buf[48];
 
-    // v13 : plus de tâche de fond séparée, donc plus besoin de spinlock -
-    // g_temperature/g_humidite sont mises à jour uniquement depuis
-    // custom_loop() (même contexte que cette fonction), lecture directe OK.
-    float temp_snapshot = g_temperature;
-    float hum_snapshot  = g_humidite;
-
-    if (!isnan(temp_snapshot)) {
-        snprintf(buf, sizeof(buf), "p1b3.text=%.1f °C", temp_snapshot);
+    // v37 - Le SHT20 interne est retire (trop de derive thermique, voir
+    // l'en-tete du fichier). p1b3 (temperature) et p1b2 (humidite) affichent
+    // maintenant la sonde ambiance deportee (D1 mini + SHT31), recue par
+    // ESP-NOW type=2 - voir espnow_handle_packet(). Appelee depuis ICI
+    // uniquement (update_dashboard_labels(), jamais depuis custom_loop()/
+    // espnow_tick()), conformement a la regle critique v7/ESPlogs 13.
+    //
+    // Verifie l'age de la derniere reception avant d'afficher : si le noeud
+    // D1 mini est eteint/hors de portee/pas encore installe depuis plus de 5
+    // minutes, les labels restent tels quels plutot que d'afficher une
+    // valeur figee ou une fausse valeur comme si elle etait a jour.
+    if (g_ambiance_dernier_recv_ms != 0 && (millis() - g_ambiance_dernier_recv_ms) < 300000UL) {
+        snprintf(buf, sizeof(buf), "p1b3.text=%.1f °C", g_ambiance_temperature);
         dispatch_text_line(buf, TAG_CUSTOM);
-    }
-    if (!isnan(hum_snapshot)) {
-        snprintf(buf, sizeof(buf), "p1b2.text=%.0f %%", hum_snapshot);
+        snprintf(buf, sizeof(buf), "p1b2.text=%.0f %%", g_ambiance_humidite);
         dispatch_text_line(buf, TAG_CUSTOM);
     }
 
     snprintf(buf, sizeof(buf), "p1b5.text=%.1f °C", g_consigne);
     dispatch_text_line(buf, TAG_CUSTOM);
-
-    // v36 - Sonde ambiance deportee (D1 mini + SHT31), recue par ESP-NOW
-    // (type=2, voir espnow_handle_packet()). Appelee depuis ICI uniquement
-    // (update_dashboard_labels(), jamais depuis custom_loop()/espnow_tick()),
-    // conformement a la regle critique v7/ESPlogs 13.
-    //
-    // Verifie l'age de la derniere reception avant d'afficher : si le noeud
-    // D1 mini est eteint/hors de portee depuis plus de 5 minutes, on laisse
-    // les labels tels quels plutot que d'afficher une valeur figee comme si
-    // elle etait a jour (contrairement au SHT20 local ci-dessus, toujours
-    // relu en direct donc pas besoin de ce garde-fou pour lui).
-    //
-    // IMPORTANT (a adapter) : p1b20/p1b21 sont des id PROVISOIRES choisis
-    // faute de visibilite sur ton pages.jsonl reel - remplace-les par les
-    // vrais id libres de ton dashboard si ce ne sont pas ceux-la (il suffit
-    // de changer les deux lignes "p1b20"/"p1b21" ci-dessous).
-    if (g_ambiance_dernier_recv_ms != 0 && (millis() - g_ambiance_dernier_recv_ms) < 300000UL) {
-        snprintf(buf, sizeof(buf), "p1b20.text=%.1f °C", g_ambiance_temperature);
-        dispatch_text_line(buf, TAG_CUSTOM);
-        snprintf(buf, sizeof(buf), "p1b21.text=%.0f %%", g_ambiance_humidite);
-        dispatch_text_line(buf, TAG_CUSTOM);
-    }
 
 #if SIMULATION_MODE
     // Vitesse affichée : la valeur manuelle si l'utilisateur a choisi "Manuel"
@@ -792,25 +449,10 @@ void custom_setup() {
     // contrôleur radio - elle est disponible dès l'initialisation matérielle.
     Serial.printf("[custom] Adresse MAC WiFi (pour appairage ESP-NOW) : %s\n", WiFi.macAddress().c_str());
 
-    // v13 : le bus I2C (SDA=15/SCL=6) est déjà initialisé par le driver
-    // tactile FT6336U d'openHASP avant l'appel à custom_setup(). On ne
-    // rappelle plus Wire.begin() ici (suggestion reçue et retenue : éviter
-    // de ré-initialiser un bus déjà configuré) ; si besoin de forcer la
-    // fréquence I2C, on utilise setClock() qui n'a pas cet effet de bord.
-    Wire.setClock(I2C_FREQ);
-
-    g_sht20_present = sht20_probe();
-    if (g_sht20_present) {
-        Serial.println(F("[SHT20] Capteur détecté à l'adresse 0x40 (bus I2C tactile partagé)"));
-    } else {
-        Serial.println(F("[SHT20] AUCUN capteur détecté à l'adresse 0x40 - vérifier que la puce est bien montée sur ce panneau"));
-    }
-
-    // v13 : plus de tâche FreeRTOS séparée pour la lecture SHT20 - la
-    // lecture I2C est maintenant une machine à états non bloquante avancée
-    // depuis custom_loop() (voir sht20_state_machine_tick() plus haut),
-    // dans le MÊME contexte que le driver tactile, pour éliminer tout accès
-    // concurrent non synchronisé au bus I2C partagé.
+    // v37 : plus d'accès I2C ici - le SHT20 interne (qui partageait le bus
+    // tactile FT6336U, SDA=15/SCL=6) est retiré (voir en-tête du fichier).
+    // Le bus I2C reste géré exclusivement par le driver tactile officiel
+    // d'openHASP, sans intervention de ce fichier.
 
     // v35 : le CAN (TWAI) est retiré (décision du 15/09 - voir mémoire du
     // projet, ESP-NOW valide et confirme fonctionnel dans les deux sens le
@@ -831,33 +473,25 @@ void custom_setup() {
     g_vitesse_manuelle        = prefs.getFloat("vit_man_val", 50.0f);
     g_volet_mode              = prefs.getUChar("volet_mode", VOLET_AUTO);
 
-    // Premier affichage du dashboard au boot (avant la première lecture
-    // SHT20 à 5s, pour éviter un écran vide pendant les premières secondes).
+    // Premier affichage du dashboard au boot (la sonde ambiance D1 mini
+    // n'aura peut-être encore rien envoyé à ce stade - p1b2/p1b3 resteront
+    // alors simplement tels quels jusqu'à la première réception).
     update_dashboard_labels();
 }
 
 void custom_loop() {
-    // v13 : fait avancer la machine à états de lecture SHT20 (non bloquante,
-    // basée sur millis()) à chaque itération de la boucle principale
-    // d'openHASP - donc dans le MÊME contexte que le driver tactile, ce qui
-    // élimine l'accès concurrent non synchronisé au bus I2C partagé qui
-    // existait avec l'ancienne tâche FreeRTOS séparée sht20_task().
-    //
     // RÈGLE CRITIQUE (héritée de la v7, NE JAMAIS ENFREINDRE) : cette
     // fonction ne doit JAMAIS appeler update_dashboard_labels() ni
     // dispatch_text_line(). Un essai précédent qui le faisait a coïncidé
-    // avec des redémarrages en boucle (ESPlogs 13). sht20_state_machine_tick()
-    // se contente de mettre à jour des variables internes (g_temperature,
-    // g_humidite, ...) - l'affichage reste exclusivement poussé par
-    // custom_every_5seconds(), comme depuis la v8. espnow_tick() (v34,
-    // remplace l'ancien can_tick() retire en v35) suit exactement la meme
-    // regle : Serial.print() uniquement, jamais de dispatch depuis
-    // custom_loop(). Le callback espnow_on_data_recv()/espnow_handle_packet()
-    // (v36, appele de maniere asynchrone par la pile ESP-NOW, pas depuis
-    // custom_loop() directement) suit la meme regle : il ne fait que
-    // memoriser g_ambiance_temperature/g_ambiance_humidite, jamais d'appel
-    // d'affichage.
-    sht20_state_machine_tick();
+    // avec des redémarrages en boucle (ESPlogs 13). espnow_tick() (v34,
+    // remplace l'ancien can_tick() retiré en v35) suit cette règle :
+    // Serial.print() uniquement, jamais de dispatch depuis custom_loop().
+    // Le callback espnow_on_data_recv()/espnow_handle_packet() (v36, appelé
+    // de manière asynchrone par la pile ESP-NOW, pas depuis custom_loop()
+    // directement) suit la même règle : il ne fait que mémoriser
+    // g_ambiance_temperature/g_ambiance_humidite, jamais d'appel
+    // d'affichage. L'affichage reste exclusivement poussé par
+    // custom_every_5seconds(), comme depuis la v8.
     espnow_tick();
 }
 
@@ -867,20 +501,19 @@ void custom_every_second() {
 
 // Exécutée dans la boucle principale d'openHASP (celle qui gère aussi
 // l'écran/le tactile) - ne doit JAMAIS bloquer. Ne fait plus aucun accès
-// I2C direct : elle se contente de publier l'état déjà lu par la machine à
-// états SHT20 (sht20_state_machine_tick(), avancée dans custom_loop()) et
-// de faire avancer les valeurs simulées.
+// I2C direct (v37, SHT20 retiré) : elle se contente de publier l'état déjà
+// reçu de la sonde ambiance déportée (ESP-NOW, voir espnow_handle_packet())
+// et de faire avancer les valeurs simulées.
 void custom_every_5seconds() {
-    // v13 : plus de spinlock nécessaire, même contexte que custom_loop().
-    float temp_snapshot = g_temperature;
-    float hum_snapshot  = g_humidite;
-
-    if (!isnan(temp_snapshot) && !isnan(hum_snapshot)) {
+    // v37 : publie la température/humidité ambiance (sonde D1 mini/SHT31)
+    // uniquement si une donnée a été reçue il y a moins de 5 minutes -
+    // mêmes règle et seuil que l'affichage dans update_dashboard_labels().
+    if (g_ambiance_dernier_recv_ms != 0 && (millis() - g_ambiance_dernier_recv_ms) < 300000UL) {
         char pubbuf[16];
-        snprintf(pubbuf, sizeof(pubbuf), "%.1f", temp_snapshot);
+        snprintf(pubbuf, sizeof(pubbuf), "%.1f", g_ambiance_temperature);
         dispatch_state_subtopic("temperature", pubbuf);
 
-        snprintf(pubbuf, sizeof(pubbuf), "%.1f", hum_snapshot);
+        snprintf(pubbuf, sizeof(pubbuf), "%.1f", g_ambiance_humidite);
         dispatch_state_subtopic("humidite", pubbuf);
     }
 
@@ -963,15 +596,14 @@ void custom_state_subtopic(const char* subtopic, const char* payload) {
 
 // Ajoute nos valeurs au message de capteurs périodique d'openHASP
 void custom_get_sensors(JsonDocument& doc) {
-    // v13 : plus de spinlock nécessaire (lecture faite dans le même
-    // contexte que l'écriture, cf custom_loop()/sht20_state_machine_tick()).
-    float temp_snapshot    = g_temperature;
-    float hum_snapshot     = g_humidite;
-    bool  present_snapshot = g_sht20_present;
+    // v37 : "sht20" renommé "ambiance" - source maintenant la sonde
+    // déportée (D1 mini/SHT31) reçue par ESP-NOW, plus le capteur interne.
+    bool present_snapshot = g_ambiance_dernier_recv_ms != 0 &&
+                            (millis() - g_ambiance_dernier_recv_ms) < 300000UL;
 
-    JsonObject sensor = doc.createNestedObject(F("sht20"));
-    sensor[F("temperature")] = temp_snapshot;
-    sensor[F("humidite")]    = hum_snapshot;
+    JsonObject sensor = doc.createNestedObject(F("ambiance"));
+    sensor[F("temperature")] = g_ambiance_temperature;
+    sensor[F("humidite")]    = g_ambiance_humidite;
     sensor[F("present")]     = present_snapshot;
 }
 
