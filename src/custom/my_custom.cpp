@@ -70,7 +70,7 @@
 // doute pour tous les tests futurs : le firmware réellement actif s'annonce
 // lui-même dès le boot, indépendamment de ce qu'on CROIT avoir flashé.
 static const char* FIRMWARE_VERSION =
-    "v35 (ESP-NOW valide bidirectionnel - code CAN/TWAI completement retire, GPIO9/GPIO7 liberes)";
+    "v36 (ESP-NOW : ajout sonde ambiance deportee D1 mini/SHT31, type=2, affichage p1b20/p1b21 provisoires)";
 
 // MODE SIMULATION - premier test du "skin" openHASP sur le vrai panneau,
 // sans ESP32 secondaire ni liaison CAN branchés. Température/humidité
@@ -85,6 +85,9 @@ static const char* FIRMWARE_VERSION =
 // --- Adressage des objets du dashboard (pages.jsonl livré à part) ---
 // Page 1 : p1b2=humidité, p1b3=température, p1b5=consigne, p1b9=vitesse
 // affichée, p1b11=programme/position affiché(e), p1b13=bouton "Regl." (page 3).
+// p1b20/p1b21 (v36, PROVISOIRES) = température/humidité ambiance (sonde
+// déportée D1 mini + SHT31, reçue par ESP-NOW type=2) - à remplacer par les
+// vrais id libres de ton pages.jsonl si ce ne sont pas ceux-là.
 // Page 2 : confirmation réinitialisation WiFi.
 // Page 3 : p3b3=sélecteur vitesse Auto/Manuel, p3b5=valeur vitesse manuelle,
 // p3b6/p3b7=boutons -/+ vitesse manuelle, p3b9=sélecteur volet Auto/Fixe/Swing.
@@ -484,6 +487,24 @@ struct __attribute__((packed)) EspNowEtat {
     uint32_t dernier_compteur; // dernier compteur de commande recu, pour verifier qu'aucun paquet n'est perdu
 };
 
+// Message ESP8266 D1 mini (sonde ambiance SHT31, deportee) -> Panlee et ->
+// ESP32 secondaire, envoye toutes les 30s (v36, voir memoire du projet :
+// capteur interne SHT20 sujet a un auto-echauffement de l'enceinte, cette
+// sonde deportee sert de reference fiable pour une future regulation).
+// Struct independante des deux precedentes (nouveau noeud ESP-NOW, pas un
+// remplacement de EspNowCommande/EspNowEtat).
+struct __attribute__((packed)) EspNowAmbiance {
+    uint8_t  version;    // = 1
+    uint8_t  type;       // 2 = ambiance (sonde D1 mini / SHT31)
+    float    temperature;
+    float    humidite;
+    uint32_t compteur;   // sequence incrementale cote D1 mini
+};
+
+static float    g_ambiance_temperature     = NAN;
+static float    g_ambiance_humidite        = NAN;
+static uint32_t g_ambiance_dernier_recv_ms = 0;
+
 static bool     g_espnow_ready = false;
 static uint8_t  g_espnow_peer_mac[6] = {0};
 static char     g_espnow_chambre[16] = "?";
@@ -501,6 +522,67 @@ static bool espnow_mac_str_to_bytes(const char* str, uint8_t* out) {
     return true;
 }
 
+// v36 - DISPATCH PARTAGE PAR TYPE DE PAQUET (ajout de la sonde ambiance
+// deportee D1 mini/SHT31, voir memoire du projet). Toute la logique de
+// traitement d'un paquet recu est maintenant ICI, independamment de la
+// signature du callback ESP-NOW (qui ne fait plus que deballer
+// data/len et appeler cette fonction) - cf les deux variantes
+// espnow_on_data_recv() juste apres, qui gerent uniquement la difference
+// de signature selon la version du coeur Arduino-ESP32 (voir commentaire
+// v34 plus bas).
+//
+// type==1 (etat/accuse du secondaire) : comportement RIGOUREUSEMENT
+// IDENTIQUE a avant (aucune logique changee, juste deplacee telle quelle).
+// type==2 (sonde ambiance D1 mini/SHT31) : NOUVEAU, independant du reste -
+// stocke juste les valeurs recues, ne touche a aucun affichage ici (regle
+// critique v7/ESPlogs 13 : jamais de dispatch_text_line()/
+// update_dashboard_labels() en dehors de custom_every_5seconds() ou d'un
+// handler d'evenement discret - cette fonction est appelee depuis le
+// callback ESP-NOW, donc hors contexte autorise pour l'affichage).
+static void espnow_handle_packet(const uint8_t* data, int len) {
+    if (len < 2) {
+        Serial.printf("[ESPNOW] Paquet recu trop court (%d octets) - ignore\n", len);
+        return;
+    }
+    uint8_t version = data[0];
+    uint8_t type    = data[1];
+    if (version != 1) {
+        Serial.printf("[ESPNOW] Paquet recu avec version inattendue (%u) - ignore\n", (unsigned)version);
+        return;
+    }
+
+    if (type == 1) {
+        if (len != (int)sizeof(EspNowEtat)) {
+            Serial.printf("[ESPNOW] Paquet type=1 de taille inattendue (%d octets, attendu %d) - ignore\n",
+                          len, (int)sizeof(EspNowEtat));
+            return;
+        }
+        EspNowEtat msg;
+        memcpy(&msg, data, sizeof(msg));
+        g_espnow_dernier_recv_ms = millis();
+        g_espnow_dernier_ack_compteur = msg.dernier_compteur;
+        Serial.printf("[ESPNOW] >>> Etat recu du secondaire (%s) : dernier compteur accuse = %u <<<\n",
+                      g_espnow_chambre, (unsigned)msg.dernier_compteur);
+
+    } else if (type == 2) {
+        if (len != (int)sizeof(EspNowAmbiance)) {
+            Serial.printf("[ESPNOW] Paquet type=2 de taille inattendue (%d octets, attendu %d) - ignore\n",
+                          len, (int)sizeof(EspNowAmbiance));
+            return;
+        }
+        EspNowAmbiance msg;
+        memcpy(&msg, data, sizeof(msg));
+        g_ambiance_temperature     = msg.temperature;
+        g_ambiance_humidite        = msg.humidite;
+        g_ambiance_dernier_recv_ms = millis();
+        Serial.printf("[ESPNOW] >>> Sonde ambiance (D1 mini/SHT31) recue : temperature=%.1f humidite=%.1f compteur=%u <<<\n",
+                      msg.temperature, msg.humidite, (unsigned)msg.compteur);
+
+    } else {
+        Serial.printf("[ESPNOW] Paquet recu avec type inconnu (%u) - ignore\n", (unsigned)type);
+    }
+}
+
 // v34 fix (build GitHub Actions casse sur toute la matrice de boards) :
 // la signature du callback esp_now_register_recv_cb() a change entre les
 // versions du coeur Arduino-ESP32 - ancien (<= core 2.x / ESP-IDF 4.4,
@@ -509,24 +591,14 @@ static bool espnow_mac_str_to_bytes(const char* str, uint8_t* out) {
 // (core 3.x / ESP-IDF 5.x) = (const esp_now_recv_info_t *info, ...).
 // Selection automatique via ESP_IDF_VERSION_MAJOR pour rester compatible
 // si le fork change un jour de version de plateforme.
+//
+// v36 : les deux variantes ne font plus que deballer data/len selon leur
+// signature respective, et delegeur tout le traitement a
+// espnow_handle_packet() ci-dessus (partagee entre les deux).
 #if defined(ESP_IDF_VERSION_MAJOR) && (ESP_IDF_VERSION_MAJOR >= 5)
 static void espnow_on_data_recv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
     (void)info;
-    if (len != (int)sizeof(EspNowEtat)) {
-        Serial.printf("[ESPNOW] Paquet recu de taille inattendue (%d octets, attendu %d) - ignore\n",
-                      len, (int)sizeof(EspNowEtat));
-        return;
-    }
-    EspNowEtat msg;
-    memcpy(&msg, data, sizeof(msg));
-    if (msg.version != 1 || msg.type != 1) {
-        Serial.println(F("[ESPNOW] Paquet recu avec version/type inattendu - ignore"));
-        return;
-    }
-    g_espnow_dernier_recv_ms = millis();
-    g_espnow_dernier_ack_compteur = msg.dernier_compteur;
-    Serial.printf("[ESPNOW] >>> Etat recu du secondaire (%s) : dernier compteur accuse = %u <<<\n",
-                  g_espnow_chambre, (unsigned)msg.dernier_compteur);
+    espnow_handle_packet(data, len);
 }
 #else
 // Ancienne signature (confirmee par l'erreur de compilation GitHub Actions
@@ -534,21 +606,7 @@ static void espnow_on_data_recv(const esp_now_recv_info_t* info, const uint8_t* 
 // (const uint8_t*, const uint8_t*, int), pas de esp_now_recv_info_t).
 static void espnow_on_data_recv(const uint8_t* mac_addr, const uint8_t* data, int len) {
     (void)mac_addr;
-    if (len != (int)sizeof(EspNowEtat)) {
-        Serial.printf("[ESPNOW] Paquet recu de taille inattendue (%d octets, attendu %d) - ignore\n",
-                      len, (int)sizeof(EspNowEtat));
-        return;
-    }
-    EspNowEtat msg;
-    memcpy(&msg, data, sizeof(msg));
-    if (msg.version != 1 || msg.type != 1) {
-        Serial.println(F("[ESPNOW] Paquet recu avec version/type inattendu - ignore"));
-        return;
-    }
-    g_espnow_dernier_recv_ms = millis();
-    g_espnow_dernier_ack_compteur = msg.dernier_compteur;
-    Serial.printf("[ESPNOW] >>> Etat recu du secondaire (%s) : dernier compteur accuse = %u <<<\n",
-                  g_espnow_chambre, (unsigned)msg.dernier_compteur);
+    espnow_handle_packet(data, len);
 }
 #endif
 
@@ -670,6 +728,28 @@ static void update_dashboard_labels() {
     snprintf(buf, sizeof(buf), "p1b5.text=%.1f °C", g_consigne);
     dispatch_text_line(buf, TAG_CUSTOM);
 
+    // v36 - Sonde ambiance deportee (D1 mini + SHT31), recue par ESP-NOW
+    // (type=2, voir espnow_handle_packet()). Appelee depuis ICI uniquement
+    // (update_dashboard_labels(), jamais depuis custom_loop()/espnow_tick()),
+    // conformement a la regle critique v7/ESPlogs 13.
+    //
+    // Verifie l'age de la derniere reception avant d'afficher : si le noeud
+    // D1 mini est eteint/hors de portee depuis plus de 5 minutes, on laisse
+    // les labels tels quels plutot que d'afficher une valeur figee comme si
+    // elle etait a jour (contrairement au SHT20 local ci-dessus, toujours
+    // relu en direct donc pas besoin de ce garde-fou pour lui).
+    //
+    // IMPORTANT (a adapter) : p1b20/p1b21 sont des id PROVISOIRES choisis
+    // faute de visibilite sur ton pages.jsonl reel - remplace-les par les
+    // vrais id libres de ton dashboard si ce ne sont pas ceux-la (il suffit
+    // de changer les deux lignes "p1b20"/"p1b21" ci-dessous).
+    if (g_ambiance_dernier_recv_ms != 0 && (millis() - g_ambiance_dernier_recv_ms) < 300000UL) {
+        snprintf(buf, sizeof(buf), "p1b20.text=%.1f °C", g_ambiance_temperature);
+        dispatch_text_line(buf, TAG_CUSTOM);
+        snprintf(buf, sizeof(buf), "p1b21.text=%.0f %%", g_ambiance_humidite);
+        dispatch_text_line(buf, TAG_CUSTOM);
+    }
+
 #if SIMULATION_MODE
     // Vitesse affichée : la valeur manuelle si l'utilisateur a choisi "Manuel"
     // sur la page 3, sinon la simulation "Auto" habituelle (sinusoïde).
@@ -772,7 +852,11 @@ void custom_loop() {
     // custom_every_5seconds(), comme depuis la v8. espnow_tick() (v34,
     // remplace l'ancien can_tick() retire en v35) suit exactement la meme
     // regle : Serial.print() uniquement, jamais de dispatch depuis
-    // custom_loop().
+    // custom_loop(). Le callback espnow_on_data_recv()/espnow_handle_packet()
+    // (v36, appele de maniere asynchrone par la pile ESP-NOW, pas depuis
+    // custom_loop() directement) suit la meme regle : il ne fait que
+    // memoriser g_ambiance_temperature/g_ambiance_humidite, jamais d'appel
+    // d'affichage.
     sht20_state_machine_tick();
     espnow_tick();
 }
