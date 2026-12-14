@@ -41,6 +41,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_now.h>
+#include <esp_wifi.h>
 #include <ArduinoJson.h>
 #include <string.h>
 #include <math.h>
@@ -495,8 +496,25 @@ void custom_loop() {
     espnow_tick();
 }
 
+// v38 - DIAGNOSTIC CANAL WIFI (debogage ESP-NOW D1 mini -> Panlee/secondaire,
+// envois en echec). N'appelle aucune fonction d'affichage (Serial.printf()
+// uniquement) - respecte donc la regle critique v7/ESPlogs 13 meme si
+// custom_every_second() est appelee tres frequemment.
 void custom_every_second() {
-    // pas utilisé pour l'instant
+    static uint32_t dernier_log = 0;
+    if (millis() - dernier_log >= 10000) {
+        dernier_log = millis();
+
+        uint8_t canal = 0;
+        wifi_second_chan_t secondaire;
+        esp_err_t err = esp_wifi_get_channel(&canal, &secondaire);
+
+        if (err == ESP_OK) {
+            Serial.printf("[ESPNOW] Canal radio : %u | WiFi : %s\n",
+                          canal,
+                          WiFi.status() == WL_CONNECTED ? "CONNECTE" : "DECONNECTE");
+        }
+    }
 }
 
 // Exécutée dans la boucle principale d'openHASP (celle qui gère aussi
