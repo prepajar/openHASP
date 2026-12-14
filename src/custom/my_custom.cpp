@@ -139,11 +139,12 @@ static const uint8_t SIM_PROGRAMMES_COUNT = 3;
 struct EspNowPeerMapping {
     const char* panlee_mac;
     const char* secondaire_mac;
+    const char* sonde_mac;   // v38 : MAC du D1 mini (sonde ambiance), "" si pas encore installee dans cette chambre
     const char* nom_chambre;
 };
 static const EspNowPeerMapping ESPNOW_PEER_TABLE[] = {
-    { "A4:CB:8F:DC:52:48", "E0:8C:FE:07:04:B0", "chambre 1" },
-    { "A4:CB:8F:DC:4E:BC", "E0:8C:FE:07:EA:7C", "chambre 2" },
+    { "A4:CB:8F:DC:52:48", "E0:8C:FE:07:04:B0", "84:0D:8E:A7:DA:BE", "chambre 1" },
+    { "A4:CB:8F:DC:4E:BC", "E0:8C:FE:07:EA:7C", "", "chambre 2" },
 };
 
 // Message Panlee -> ESP32 secondaire, envoyé toutes les 2s (même cadence
@@ -184,6 +185,8 @@ static uint32_t g_ambiance_dernier_recv_ms = 0;
 
 static bool     g_espnow_ready = false;
 static uint8_t  g_espnow_peer_mac[6] = {0};
+static uint8_t  g_espnow_sonde_mac[6] = {0};   // v38 : D1 mini (sonde ambiance), si present dans la table
+static bool     g_espnow_sonde_enregistree = false;
 static char     g_espnow_chambre[16] = "?";
 static uint32_t g_espnow_compteur_tx = 0;
 static uint32_t g_espnow_next_send_ms = 0;
@@ -294,11 +297,13 @@ static void espnow_setup() {
 
     bool found = false;
     const char* secondaire_mac_str = "";
+    const char* sonde_mac_str = "";
     for (const auto& p : ESPNOW_PEER_TABLE) {
         if (my_mac.equalsIgnoreCase(p.panlee_mac)) {
             espnow_mac_str_to_bytes(p.secondaire_mac, g_espnow_peer_mac);
             strncpy(g_espnow_chambre, p.nom_chambre, sizeof(g_espnow_chambre) - 1);
             secondaire_mac_str = p.secondaire_mac;
+            sonde_mac_str = p.sonde_mac;
             found = true;
             break;
         }
@@ -329,6 +334,35 @@ static void espnow_setup() {
     if (err != ESP_OK) {
         Serial.printf("[ESPNOW] Echec esp_now_add_peer() : %d\n", (int)err);
         return;
+    }
+
+    // v38 - le D1 mini (sonde ambiance) n'etait jusqu'ici connu de PERSONNE
+    // cote Panlee (aucune entree dans sa table) : seule la reception brute
+    // marchait (esp_now_register_recv_cb() accepte tout paquet quel que
+    // soit l'expediteur), mais sans peer enregistre ici, l'accuse de
+    // reception bas niveau attendu par le D1 mini pour valider son envoi
+    // pouvait echouer ("erreur transmission" cote D1 mini). On l'enregistre
+    // donc explicitement, comme pour le secondaire - uniquement si la table
+    // fournit une adresse non vide pour cette chambre (chambre 2 n'a pas
+    // encore de D1 mini installe).
+    if (sonde_mac_str != nullptr && sonde_mac_str[0] != '\0') {
+        if (espnow_mac_str_to_bytes(sonde_mac_str, g_espnow_sonde_mac)) {
+            esp_now_peer_info_t peer_sonde = {};
+            memcpy(peer_sonde.peer_addr, g_espnow_sonde_mac, 6);
+            peer_sonde.channel = 0;
+            peer_sonde.encrypt = false;
+            err = esp_now_add_peer(&peer_sonde);
+            if (err == ESP_OK) {
+                g_espnow_sonde_enregistree = true;
+                Serial.printf("[ESPNOW] Sonde ambiance (D1 mini) enregistree comme peer : %s\n", sonde_mac_str);
+            } else {
+                Serial.printf("[ESPNOW] Echec esp_now_add_peer() pour la sonde ambiance : %d\n", (int)err);
+            }
+        } else {
+            Serial.printf("[ESPNOW] Adresse MAC de sonde invalide dans la table : %s\n", sonde_mac_str);
+        }
+    } else {
+        Serial.println(F("[ESPNOW] Pas de sonde ambiance (D1 mini) configuree pour cette chambre."));
     }
 
     g_espnow_ready = true;
