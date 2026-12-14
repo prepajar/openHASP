@@ -57,7 +57,7 @@
 // doute pour tous les tests futurs : le firmware réellement actif s'annonce
 // lui-même dès le boot, indépendamment de ce qu'on CROIT avoir flashé.
 static const char* FIRMWARE_VERSION =
-    "v37 (SHT20 interne retire - trop de derive thermique - p1b2/p1b3 utilisent la sonde ambiance deportee D1 mini/SHT31)";
+    "v39 - ESP-NOW apres connexion WiFi + filtrage MAC";
 
 // MODE SIMULATION - premier test du "skin" openHASP sur le vrai panneau,
 // sans ESP32 secondaire ni liaison CAN branchés. Température/humidité
@@ -275,18 +275,59 @@ static void espnow_handle_packet(const uint8_t* data, int len) {
 // v36 : les deux variantes ne font plus que deballer data/len selon leur
 // signature respective, et delegeur tout le traitement a
 // espnow_handle_packet() ci-dessus (partagee entre les deux).
+//
+// v39 - FILTRAGE PAR ADRESSE MAC DE L'EXPEDITEUR : jusqu'ici l'adresse MAC
+// fournie par le callback etait entierement ignoree ((void)info;/
+// (void)mac_addr;) - n'importe quel appareil ESP-NOW a portee envoyant un
+// paquet au bon format (version=1, type connu) aurait ete accepte, quelle
+// que soit sa provenance reelle. Avec 2 chambres identiques sur le meme
+// reseau, ce n'etait pas sans risque. espnow_rx_filtre() recupere
+// maintenant la vraie adresse MAC de l'expediteur (avant, elle etait
+// juste jetee) et ne transmet a espnow_handle_packet() que :
+//   - un paquet type=2 (ambiance) si son expediteur correspond exactement
+//     a la sonde (D1 mini) enregistree pour cette chambre ;
+//   - un paquet type=1 (etat secondaire) si son expediteur correspond
+//     exactement au secondaire enregistre pour cette chambre.
+// Les autres types (ex: 0, non utilise en reception) passent tels quels a
+// espnow_handle_packet(), qui les logue deja comme "type inconnu".
+static void espnow_mac_vers_texte(const uint8_t* mac, char* out, size_t out_len) {
+    snprintf(out, out_len, "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+static void espnow_rx_filtre(const uint8_t* mac, const uint8_t* data, int len) {
+    char mac_txt[18];
+    espnow_mac_vers_texte(mac, mac_txt, sizeof(mac_txt));
+
+    uint8_t type = (len >= 2) ? data[1] : 0xFF;
+
+    if (type == 2) {
+        if (!g_espnow_sonde_enregistree || memcmp(mac, g_espnow_sonde_mac, 6) != 0) {
+            Serial.printf("[ESPNOW] Paquet type=2 recu de %s, rejete (ne correspond pas a la sonde enregistree pour cette chambre)\n",
+                          mac_txt);
+            return;
+        }
+    } else if (type == 1) {
+        if (memcmp(mac, g_espnow_peer_mac, 6) != 0) {
+            Serial.printf("[ESPNOW] Paquet type=1 recu de %s, rejete (ne correspond pas au secondaire enregistre pour cette chambre)\n",
+                          mac_txt);
+            return;
+        }
+    }
+
+    espnow_handle_packet(data, len);
+}
+
 #if defined(ESP_IDF_VERSION_MAJOR) && (ESP_IDF_VERSION_MAJOR >= 5)
 static void espnow_on_data_recv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
-    (void)info;
-    espnow_handle_packet(data, len);
+    espnow_rx_filtre(info->src_addr, data, len);
 }
 #else
 // Ancienne signature (confirmee par l'erreur de compilation GitHub Actions
 // du 15/09 : platform-espressif32 2023.10.03, esp_now_recv_cb_t attend
 // (const uint8_t*, const uint8_t*, int), pas de esp_now_recv_info_t).
 static void espnow_on_data_recv(const uint8_t* mac_addr, const uint8_t* data, int len) {
-    (void)mac_addr;
-    espnow_handle_packet(data, len);
+    espnow_rx_filtre(mac_addr, data, len);
 }
 #endif
 
@@ -324,15 +365,26 @@ static void espnow_setup() {
         Serial.printf("[ESPNOW] Echec esp_now_init() : %d\n", (int)err);
         return;
     }
-    esp_now_register_recv_cb(espnow_on_data_recv);
+    err = esp_now_register_recv_cb(espnow_on_data_recv);
+    if (err != ESP_OK) {
+        // v39 : esp_now_deinit() avant de sortir - espnow_setup() peut
+        // desormais etre rappelee (retry depuis custom_every_second()), il
+        // faut donc repartir d'un etat propre plutot que de laisser ESP-NOW
+        // a moitie initialise (un futur esp_now_init() echouerait sinon).
+        Serial.printf("[ESPNOW] Echec esp_now_register_recv_cb() : %d\n", (int)err);
+        esp_now_deinit();
+        return;
+    }
 
     esp_now_peer_info_t peer = {};
     memcpy(peer.peer_addr, g_espnow_peer_mac, 6);
-    peer.channel = 0;      // 0 = suivre le canal WiFi courant de ce Panlee
-    peer.encrypt = false;  // pas de chiffrement pour ce premier test (a revoir plus tard si besoin)
+    peer.channel = 0;           // 0 = suivre le canal WiFi courant de ce Panlee
+    peer.encrypt = false;       // pas de chiffrement pour ce premier test (a revoir plus tard si besoin)
+    peer.ifidx   = WIFI_IF_STA; // v39 : interface explicite (evite toute ambiguite STA/AP)
     err = esp_now_add_peer(&peer);
     if (err != ESP_OK) {
         Serial.printf("[ESPNOW] Echec esp_now_add_peer() : %d\n", (int)err);
+        esp_now_deinit();  // v39 : idem, pour permettre une nouvelle tentative propre
         return;
     }
 
@@ -351,6 +403,7 @@ static void espnow_setup() {
             memcpy(peer_sonde.peer_addr, g_espnow_sonde_mac, 6);
             peer_sonde.channel = 0;
             peer_sonde.encrypt = false;
+            peer_sonde.ifidx   = WIFI_IF_STA;  // v39 : idem peer secondaire
             err = esp_now_add_peer(&peer_sonde);
             if (err == ESP_OK) {
                 g_espnow_sonde_enregistree = true;
@@ -498,7 +551,13 @@ void custom_setup() {
 
     // v34 : démarrage du lien ESP-NOW vers l'ESP32 secondaire - voir
     // espnow_setup() plus haut pour le détail.
-    espnow_setup();
+    // v39 : NE PLUS appeler espnow_setup() ici - a ce stade (tout debut de
+    // custom_setup(), donc tout debut du boot), le WiFi n'a pas encore
+    // associe/obtenu d'IP (confirme par les logs : ~0,05s ici contre ~8,5s
+    // pour "WIFI: Adresse IP reçue"). espnow_setup() est maintenant appelee
+    // depuis custom_every_second(), une fois WiFi.status() == WL_CONNECTED
+    // (voir plus bas) - evite de lier les peers ESP-NOW a un canal perime.
+    // espnow_setup();
 
     // Consigne : rechargée depuis la NVS (survit à un reboot/reflash tant
     // que la partition NVS n'est pas effacée), sinon valeur par défaut 20°C.
@@ -530,11 +589,41 @@ void custom_loop() {
     espnow_tick();
 }
 
-// v38 - DIAGNOSTIC CANAL WIFI (debogage ESP-NOW D1 mini -> Panlee/secondaire,
-// envois en echec). N'appelle aucune fonction d'affichage (Serial.printf()
-// uniquement) - respecte donc la regle critique v7/ESPlogs 13 meme si
-// custom_every_second() est appelee tres frequemment.
+// v39 - INITIALISATION ESP-NOW DIFFEREE JUSQU'A LA CONNEXION WIFI REELLE.
+// Hypothese confirmee par les logs de boot eux-memes : custom_setup() (donc
+// l'ancien appel direct a espnow_setup()) s'execute vers 0,05s apres le
+// boot, alors qu'openHASP n'obtient son adresse IP (WiFi reellement
+// associe/sur son canal final) qu'a ~8,5s. Or peer.channel = 0 signifie
+// "suivre le canal WiFi courant" - si ce canal est capture/fige au moment
+// de l'enregistrement du peer, et que cet enregistrement a lieu AVANT que
+// le WiFi soit sur son canal definitif, les peers ESP-NOW peuvent se
+// retrouver lies a un canal perime, meme si les diagnostics ulterieurs
+// (custom_every_second() lui-meme, ci-dessous) rapportent ensuite le bon
+// canal pour l'interface en general. Ceci expliquerait un taux d'echec de
+// 100% malgre un canal "correct" en apparence.
+//
+// Fix : espnow_setup() n'est plus appelee depuis custom_setup() (voir
+// l'appel commente plus haut) mais seulement ICI, une fois que
+// WiFi.status() == WL_CONNECTED, avec une tentative toutes les 5s tant que
+// g_espnow_ready reste false. N'appelle aucune fonction d'affichage
+// (Serial.printf() uniquement) - respecte donc la regle critique v7/
+// ESPlogs 13 meme si custom_every_second() est appelee tres frequemment.
 void custom_every_second() {
+    if (WiFi.status() != WL_CONNECTED) {
+        return;
+    }
+
+    static uint32_t derniere_tentative = 0;
+    if (!g_espnow_ready && (millis() - derniere_tentative >= 5000)) {
+        derniere_tentative = millis();
+        Serial.println(F("[ESPNOW] WiFi connecte - (re)tentative d'initialisation ESP-NOW..."));
+        WiFi.setSleep(false);  // v39 : pas d'economie d'energie WiFi cote Panlee non plus (meme logique que power_save_mode: none cote D1 mini)
+        espnow_setup();
+    }
+
+    // v38 : diagnostic canal radio, conserve tel quel - indique maintenant
+    // aussi l'etat de g_espnow_ready pour voir d'un coup d'oeil si
+    // l'initialisation differee ci-dessus a fini par aboutir.
     static uint32_t dernier_log = 0;
     if (millis() - dernier_log >= 10000) {
         dernier_log = millis();
@@ -544,9 +633,10 @@ void custom_every_second() {
         esp_err_t err = esp_wifi_get_channel(&canal, &secondaire);
 
         if (err == ESP_OK) {
-            Serial.printf("[ESPNOW] Canal radio : %u | WiFi : %s\n",
+            Serial.printf("[ESPNOW] Canal radio : %u | WiFi : %s | ESP-NOW pret : %s\n",
                           canal,
-                          WiFi.status() == WL_CONNECTED ? "CONNECTE" : "DECONNECTE");
+                          WiFi.status() == WL_CONNECTED ? "CONNECTE" : "DECONNECTE",
+                          g_espnow_ready ? "OUI" : "NON");
         }
     }
 }
