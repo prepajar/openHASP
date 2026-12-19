@@ -1,3 +1,4 @@
+
 // =====================================================================
 // my_custom.cpp - Code personnalisé du panneau ZX3D95CE01S-TR-4848
 // (Panlee), intégré dans openHASP via son mécanisme officiel de code
@@ -57,7 +58,7 @@
 // doute pour tous les tests futurs : le firmware réellement actif s'annonce
 // lui-même dès le boot, indépendamment de ce qu'on CROIT avoir flashé.
 static const char* FIRMWARE_VERSION =
-    "v39 - ESP-NOW apres connexion WiFi + filtrage MAC";
+    "v42 - Positions fixes 1/2/3 en mode Fixe";
 
 // MODE SIMULATION - premier test du "skin" openHASP sur le vrai panneau,
 // sans ESP32 secondaire ni liaison CAN branchés. Température/humidité
@@ -76,7 +77,10 @@ static const char* FIRMWARE_VERSION =
 // affiché(e), p1b13=bouton "Regl." (page 3).
 // Page 2 : confirmation réinitialisation WiFi.
 // Page 3 : p3b3=sélecteur vitesse Auto/Manuel, p3b5=valeur vitesse manuelle,
-// p3b6/p3b7=boutons -/+ vitesse manuelle, p3b9=sélecteur volet Auto/Fixe/Swing.
+// p3b6/p3b7=boutons -/+ vitesse manuelle, p3b9=sélecteur volet Auto/Fixe/Swing,
+// p3b10=sélecteur position "1"/"2"/"3" en mode Fixe (v42, id PROVISOIRE -
+// à ajuster si l'objet réel dans pages.jsonl porte un autre id, voir
+// custom_state_subtopic()).
 // À AJUSTER ICI si tu changes les id dans pages.jsonl.
 
 // --- Consigne utilisateur (stockée en NVS pour survivre à un reboot) ---
@@ -99,6 +103,13 @@ static const float VITESSE_MANUELLE_MAX  = 100.0f;
 
 enum VoletMode : uint8_t { VOLET_AUTO = 0, VOLET_FIXE = 1, VOLET_SWING = 2 };
 static uint8_t g_volet_mode = VOLET_AUTO;
+
+// v42 - Position choisie en mode "Fixe" (1, 2 ou 3 - voir le nouveau
+// sélecteur p3b10 dans custom_state_subtopic() plus bas). Les 3 positions
+// correspondent à des cibles d'angle AS5600 fixes côté secondaire
+// (comptes depuis la butée fermée, réglables sans reflash via la page web
+// de l'ESP32 secondaire). N'a aucun effet tant que g_volet_mode != VOLET_FIXE.
+static uint8_t g_volet_fixe_position = 1;
 
 // --- Valeurs simulées (mode simulation uniquement) ---
 static float   g_sim_vitesse = 0.0f;
@@ -150,11 +161,12 @@ static const EspNowPeerMapping ESPNOW_PEER_TABLE[] = {
 // Message Panlee -> ESP32 secondaire, envoyé toutes les 2s (même cadence
 // que l'ancien heartbeat CAN).
 struct __attribute__((packed)) EspNowCommande {
-    uint8_t  version;   // = 1 (permet de detecter un desaccord de format)
-    uint8_t  type;      // 0 = commande/heartbeat
-    uint8_t  volet_mode;// copie de g_volet_mode : 0=Auto,1=Fixe,2=Swing
-    float    consigne;  // consigne de temperature (pas encore utilisee cote secondaire, prevu pour le pilotage ventilateur)
-    uint32_t compteur;  // sequence incrementale, permet au secondaire de detecter les paquets perdus
+    uint8_t  version;      // = 1 (permet de detecter un desaccord de format)
+    uint8_t  type;         // 0 = commande/heartbeat
+    uint8_t  volet_mode;   // copie de g_volet_mode : 0=Auto,1=Fixe,2=Swing
+    float    consigne;     // consigne de temperature (pas encore utilisee cote secondaire, prevu pour le pilotage ventilateur)
+    uint32_t compteur;     // sequence incrementale, permet au secondaire de detecter les paquets perdus
+    uint8_t  position_fixe;// v42 : position choisie en mode Fixe (1, 2 ou 3) - ignoree par le secondaire si volet_mode != Fixe. AJOUTE EN FIN DE STRUCT (paquet passe de 11 a 12 octets) : le secondaire doit etre mis a jour en meme temps (verification stricte de la taille du paquet).
 };
 
 // Message ESP32 secondaire -> Panlee (v34 : juste un accuse de reception
@@ -427,11 +439,12 @@ static void espnow_send_commande() {
     if (!g_espnow_ready) return;
 
     EspNowCommande msg;
-    msg.version    = 1;
-    msg.type       = 0;
-    msg.volet_mode = g_volet_mode;
-    msg.consigne   = g_consigne;
-    msg.compteur   = ++g_espnow_compteur_tx;
+    msg.version       = 1;
+    msg.type          = 0;
+    msg.volet_mode    = g_volet_mode;
+    msg.consigne      = g_consigne;
+    msg.compteur      = ++g_espnow_compteur_tx;
+    msg.position_fixe = g_volet_fixe_position;
 
     esp_err_t err = esp_now_send(g_espnow_peer_mac, (const uint8_t*)&msg, sizeof(msg));
     if (err != ESP_OK) {
@@ -504,13 +517,14 @@ static void update_dashboard_labels() {
 
     // Position du volet affichée : Fixe/Swing si choisi explicitement, sinon
     // le cycle de simulation habituel en mode "Auto".
-    const char* volet_text;
-    switch (g_volet_mode) {
-        case VOLET_FIXE:  volet_text = "Fixe";      break;
-        case VOLET_SWING: volet_text = "Oscillant"; break;
-        default:          volet_text = SIM_PROGRAMMES[g_sim_prog_index]; break; // VOLET_AUTO
+    if (g_volet_mode == VOLET_FIXE) {
+        // v42 : affiche la position choisie (1/2/3), pas juste "Fixe".
+        snprintf(buf, sizeof(buf), "p1b11.text=Fixe %u", g_volet_fixe_position);
+    } else if (g_volet_mode == VOLET_SWING) {
+        snprintf(buf, sizeof(buf), "p1b11.text=Oscillant");
+    } else { // VOLET_AUTO
+        snprintf(buf, sizeof(buf), "p1b11.text=%s", SIM_PROGRAMMES[g_sim_prog_index]);
     }
-    snprintf(buf, sizeof(buf), "p1b11.text=%s", volet_text);
     dispatch_text_line(buf, TAG_CUSTOM);
 
     // Réglages page 3 : valeur manuelle toujours affichée là-bas, qu'elle soit
@@ -566,6 +580,7 @@ void custom_setup() {
     g_vitesse_manuelle_active = prefs.getBool("vit_man_on", false);
     g_vitesse_manuelle        = prefs.getFloat("vit_man_val", 50.0f);
     g_volet_mode              = prefs.getUChar("volet_mode", VOLET_AUTO);
+    g_volet_fixe_position     = prefs.getUChar("volet_fixe_pos", 1);
 
     // Premier affichage du dashboard au boot (la sonde ambiance D1 mini
     // n'aura peut-être encore rien envoyé à ce stade - p1b2/p1b3 resteront
@@ -732,6 +747,30 @@ void custom_state_subtopic(const char* subtopic, const char* payload) {
         // v34 : envoi immediat au secondaire par ESP-NOW, sans attendre le
         // prochain heartbeat (jusqu'a 2s) - un changement de mode volet doit
         // se sentir reactif, comme un appui physique.
+        espnow_send_commande();
+
+    } else if (strcmp(subtopic, "p3b10") == 0) {
+        // v42 - Sélecteur de position en mode "Fixe" : options ["1","2","3"]
+        // -> val 0/1/2, converti en position 1/2/3. NOM D'OBJET A CONFIRMER/
+        // AJUSTER : "p3b10" est un nom provisoire choisi en l'absence du
+        // fichier pages.jsonl - si le widget réel porte un autre id dans
+        // pages.jsonl, changer la chaîne ci-dessous en conséquence (seule
+        // ligne à toucher). Comme p3b9, un "btnmatrix" (toggle+one_check)
+        // publie son état ici plutôt que de passer par custom_topic_payload().
+        StaticJsonDocument<128> doc;
+        if (deserializeJson(doc, payload) != DeserializationError::Ok) return;
+        int val = doc["val"] | -1;
+        if (val < 0 || val > 2) return;
+
+        g_volet_fixe_position = (uint8_t)(val + 1);
+        prefs.putUChar("volet_fixe_pos", g_volet_fixe_position);
+        Serial.printf("[custom] Position fixe -> %u\n", g_volet_fixe_position);
+        update_dashboard_labels();
+
+        // N'a d'effet pratique que si g_volet_mode == VOLET_FIXE, mais on
+        // envoie dans tous les cas : pas de surcoût (le secondaire ignore ce
+        // champ hors mode Fixe), et la valeur est déjà à jour dès qu'on
+        // repasse en Fixe sans avoir à y retoucher.
         espnow_send_commande();
     }
 }
