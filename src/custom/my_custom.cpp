@@ -1,4 +1,3 @@
-
 // =====================================================================
 // my_custom.cpp - Code personnalisé du panneau ZX3D95CE01S-TR-4848
 // (Panlee), intégré dans openHASP via son mécanisme officiel de code
@@ -78,9 +77,10 @@ static const char* FIRMWARE_VERSION =
 // Page 2 : confirmation réinitialisation WiFi.
 // Page 3 : p3b3=sélecteur vitesse Auto/Manuel, p3b5=valeur vitesse manuelle,
 // p3b6/p3b7=boutons -/+ vitesse manuelle, p3b9=sélecteur volet Auto/Fixe/Swing,
-// p3b10=sélecteur position "1"/"2"/"3" en mode Fixe (v42, id PROVISOIRE -
-// à ajuster si l'objet réel dans pages.jsonl porte un autre id, voir
-// custom_state_subtopic()).
+// p3b10=bouton "Retour" (déjà existant), p3b11=sélecteur position "1"/"2"/"3"
+// en mode Fixe (v42, ajouté dans pages_1.jsonl juste sous p3b9 - masqué
+// par défaut, affiché uniquement quand "Fixe" est sélectionné, voir
+// update_dashboard_labels() et custom_state_subtopic()).
 // À AJUSTER ICI si tu changes les id dans pages.jsonl.
 
 // --- Consigne utilisateur (stockée en NVS pour survivre à un reboot) ---
@@ -508,6 +508,22 @@ static void update_dashboard_labels() {
     snprintf(buf, sizeof(buf), "p1b5.text=%.1f °C", g_consigne);
     dispatch_text_line(buf, TAG_CUSTOM);
 
+    // v42 - Affiche/masque le sélecteur de position fixe (p3b11, page 3)
+    // selon le mode volet en cours : inutile de l'afficher en Auto/Swing.
+    // En dehors de SIMULATION_MODE exprès (ce n'est pas une valeur simulée,
+    // c'est un réglage d'interface bien réel). Couvre aussi le cas du boot
+    // (appelée une fois à la fin de custom_setup()) : si le panneau redémarre
+    // alors qu'il était déjà en mode Fixe, le sélecteur réapparaît sans
+    // attendre un changement de mode.
+    snprintf(buf, sizeof(buf), "p3b11.hidden=%d", (g_volet_mode == VOLET_FIXE) ? 0 : 1);
+    dispatch_text_line(buf, TAG_CUSTOM);
+    // Garde aussi le bouton sélectionné du sélecteur en phase avec
+    // g_volet_fixe_position (utile au boot : sans ça, le sélecteur
+    // réapparaîtrait toujours sur "1" même si "2" ou "3" était choisi avant
+    // le redémarrage).
+    snprintf(buf, sizeof(buf), "p3b11.val=%u", (unsigned)(g_volet_fixe_position - 1));
+    dispatch_text_line(buf, TAG_CUSTOM);
+
 #if SIMULATION_MODE
     // Vitesse affichée : la valeur manuelle si l'utilisateur a choisi "Manuel"
     // sur la page 3, sinon la simulation "Auto" habituelle (sinusoïde).
@@ -749,14 +765,11 @@ void custom_state_subtopic(const char* subtopic, const char* payload) {
         // se sentir reactif, comme un appui physique.
         espnow_send_commande();
 
-    } else if (strcmp(subtopic, "p3b10") == 0) {
+    } else if (strcmp(subtopic, "p3b11") == 0) {
         // v42 - Sélecteur de position en mode "Fixe" : options ["1","2","3"]
-        // -> val 0/1/2, converti en position 1/2/3. NOM D'OBJET A CONFIRMER/
-        // AJUSTER : "p3b10" est un nom provisoire choisi en l'absence du
-        // fichier pages.jsonl - si le widget réel porte un autre id dans
-        // pages.jsonl, changer la chaîne ci-dessous en conséquence (seule
-        // ligne à toucher). Comme p3b9, un "btnmatrix" (toggle+one_check)
-        // publie son état ici plutôt que de passer par custom_topic_payload().
+        // -> val 0/1/2, converti en position 1/2/3. Comme p3b9, un
+        // "btnmatrix" (toggle+one_check) publie son état ici plutôt que de
+        // passer par custom_topic_payload().
         StaticJsonDocument<128> doc;
         if (deserializeJson(doc, payload) != DeserializationError::Ok) return;
         int val = doc["val"] | -1;
