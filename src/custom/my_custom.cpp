@@ -57,7 +57,7 @@
 // doute pour tous les tests futurs : le firmware réellement actif s'annonce
 // lui-même dès le boot, indépendamment de ce qu'on CROIT avoir flashé.
 static const char* FIRMWARE_VERSION =
-    "v42 - Positions fixes 1/2/3 en mode Fixe";
+    "v43 - Vitesse ventilateur (p3b5/p3b6/p3b7) transmise au secondaire";
 
 // MODE SIMULATION - premier test du "skin" openHASP sur le vrai panneau,
 // sans ESP32 secondaire ni liaison CAN branchés. Température/humidité
@@ -76,7 +76,10 @@ static const char* FIRMWARE_VERSION =
 // affiché(e), p1b13=bouton "Regl." (page 3).
 // Page 2 : confirmation réinitialisation WiFi.
 // Page 3 : p3b3=sélecteur vitesse Auto/Manuel, p3b5=valeur vitesse manuelle,
-// p3b6/p3b7=boutons -/+ vitesse manuelle, p3b9=sélecteur volet Auto/Fixe/Swing,
+// p3b6/p3b7=boutons -/+ vitesse manuelle (pas de 5%, v43 : désormais transmise
+// pour de vrai au secondaire via EspNowCommande::vitesse_ventilateur, cf
+// espnow_send_commande() - avant v43 cette valeur n'alimentait que
+// l'affichage simulé), p3b9=sélecteur volet Auto/Fixe/Swing,
 // p3b10=bouton "Retour" (déjà existant), p3b11=sélecteur position "1"/"2"/"3"
 // en mode Fixe (v42, ajouté dans pages_1.jsonl juste sous p3b9 - masqué
 // par défaut, affiché uniquement quand "Fixe" est sélectionné, voir
@@ -167,6 +170,7 @@ struct __attribute__((packed)) EspNowCommande {
     float    consigne;     // consigne de temperature (pas encore utilisee cote secondaire, prevu pour le pilotage ventilateur)
     uint32_t compteur;     // sequence incrementale, permet au secondaire de detecter les paquets perdus
     uint8_t  position_fixe;// v42 : position choisie en mode Fixe (1, 2 ou 3) - ignoree par le secondaire si volet_mode != Fixe. AJOUTE EN FIN DE STRUCT (paquet passe de 11 a 12 octets) : le secondaire doit etre mis a jour en meme temps (verification stricte de la taille du paquet).
+    uint8_t  vitesse_ventilateur; // v43 : g_vitesse_manuelle (0-100%), copiee telle quelle quel que soit l'etat du selecteur Auto/Manuel (p3b3) - il n'existe pas encore de vraie regulation Auto cote reel, seule la simulation d'affichage distinguait les deux. Cote secondaire, pilote directement "Ventilateur consigne (%)" (voir esp32_secondaire_espnow_chambre1.yaml, number ventilateur_consigne_pourcent). AJOUTE EN FIN DE STRUCT (paquet passe de 12 a 13 octets) : le secondaire doit etre mis a jour en meme temps (verification stricte de la taille du paquet).
 };
 
 // Message ESP32 secondaire -> Panlee (v34 : juste un accuse de reception
@@ -445,6 +449,7 @@ static void espnow_send_commande() {
     msg.consigne      = g_consigne;
     msg.compteur      = ++g_espnow_compteur_tx;
     msg.position_fixe = g_volet_fixe_position;
+    msg.vitesse_ventilateur = (uint8_t) g_vitesse_manuelle; // v43 - cf commentaire sur le champ dans EspNowCommande
 
     esp_err_t err = esp_now_send(g_espnow_peer_mac, (const uint8_t*)&msg, sizeof(msg));
     if (err != ESP_OK) {
