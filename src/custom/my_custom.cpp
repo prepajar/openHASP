@@ -42,6 +42,7 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <esp_system.h>
 #include <ArduinoJson.h>
 #include <string.h>
 #include <math.h>
@@ -59,7 +60,7 @@
 // doute pour tous les tests futurs : le firmware réellement actif s'annonce
 // lui-même dès le boot, indépendamment de ce qu'on CROIT avoir flashé.
 static const char* FIRMWARE_VERSION =
-    "v43-skin-live1 - Pilotage ESP-NOW / demarrage sans prise de commande";
+    "v43-skin-live2 - Apprentissage volet a la demande";
 
 // V1.9 : sortie du test graphique. La commande réelle est autorisée
 // seulement après un appui volontaire sur Marche. Aucun envoi au boot.
@@ -199,6 +200,19 @@ static uint32_t g_espnow_next_send_ms = 0;
 static uint32_t g_espnow_dernier_recv_ms = 0;
 static uint32_t g_espnow_dernier_ack_compteur = 0;
 
+// Extension independante de la commande v43 (toujours 13 octets).
+// Requete type=3 (6 octets) : version/type/jeton uint32.
+// Retour type=4 (7 octets) : version/type/jeton uint32/etat.
+// Etats radio 1=en cours, 2=termine, 3=refuse, 4=echec.
+enum LearnState : uint8_t { LEARN_IDLE=0, LEARN_PENDING, LEARN_RUNNING,
+    LEARN_DONE, LEARN_REFUSED, LEARN_FAILED, LEARN_UNKNOWN };
+static volatile uint8_t g_learn_state = LEARN_IDLE;
+static volatile uint32_t g_learn_token = 0;
+static uint32_t g_learn_started_ms = 0;
+static bool learn_busy() {
+    return g_learn_state == LEARN_PENDING || g_learn_state == LEARN_RUNNING;
+}
+
 static bool espnow_mac_str_to_bytes(const char* str, uint8_t* out) {
     unsigned int b[6];
     if (sscanf(str, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
@@ -249,6 +263,18 @@ static void espnow_handle_packet(const uint8_t* data, int len) {
         g_espnow_dernier_ack_compteur = msg.dernier_compteur;
         Serial.printf("[ESPNOW] >>> Etat recu du secondaire (%s) : dernier compteur accuse = %u <<<\n",
                       g_espnow_chambre, (unsigned)msg.dernier_compteur);
+
+    } else if (type == 4) {
+        if (len != 7) return;
+        uint32_t token;
+        memcpy(&token, data+2, sizeof(token));
+        if (token == 0 || token != g_learn_token || data[6] < 1 || data[6] > 4) return;
+        const uint8_t etat = (uint8_t)(data[6] + 1);
+        // Ignore un ancien retour 'en cours' arrive apres un resultat definitif.
+        if (g_learn_state == LEARN_DONE || g_learn_state == LEARN_REFUSED || g_learn_state == LEARN_FAILED) return;
+        g_learn_state = etat;
+        Serial.printf("[ESPNOW] Apprentissage volet : jeton=%lu etat=%u\n",
+                      (unsigned long)token, (unsigned)data[6]);
 
     } else if (type == 2) {
         if (len != (int)sizeof(EspNowAmbiance)) {
@@ -313,7 +339,7 @@ static void espnow_rx_filtre(const uint8_t* mac, const uint8_t* data, int len) {
                           mac_txt);
             return;
         }
-    } else if (type == 1) {
+    } else if (type == 1 || type == 4) {
         if (memcmp(mac, g_espnow_peer_mac, 6) != 0) {
             Serial.printf("[ESPNOW] Paquet type=1 recu de %s, rejete (ne correspond pas au secondaire enregistre pour cette chambre)\n",
                           mac_txt);
@@ -462,6 +488,11 @@ static void espnow_send_commande() {
 static void espnow_tick() {
     if (!g_espnow_ready) return;
     uint32_t now = millis();
+    if ((g_learn_state == LEARN_PENDING && now - g_learn_started_ms > 12000UL) ||
+        (g_learn_state == LEARN_RUNNING && now - g_learn_started_ms > 170000UL)) {
+        g_learn_state = LEARN_UNKNOWN;
+        Serial.println(F("[ESPNOW] Apprentissage : pas de resultat confirme"));
+    }
 
     if ((int32_t)(now - g_espnow_next_send_ms) >= 0) {
         espnow_send_commande();
@@ -511,6 +542,46 @@ static void skin_cmd(const char* fmt, ...) {
     g_skin_sync = prev;
 }
 
+static void skin_learn_status() {
+    const char* message = "Appuyer sur Lancer pour confirmer.";
+    const bool ready = g_control_armed && !g_skin_on && g_espnow_ready &&
+        WiFi.status() == WL_CONNECTED && g_espnow_dernier_recv_ms != 0 &&
+        (millis() - g_espnow_dernier_recv_ms) < 6500UL;
+    switch (g_learn_state) {
+        case LEARN_PENDING: message = "Attente de confirmation..."; break;
+        case LEARN_RUNNING: message = "Réapprentissage en cours..."; break;
+        case LEARN_DONE: message = "Réapprentissage terminé."; break;
+        case LEARN_REFUSED: message = "Refusé : vérifier arrêt et volet immobile."; break;
+        case LEARN_FAILED: message = "Échec : vérifier le volet et les logs."; break;
+        case LEARN_UNKNOWN: message = "Pas de réponse confirmée. Voir les logs."; break;
+        default: if (!ready) message = "Mettre en OFF et attendre la liaison."; break;
+    }
+    skin_cmd("p4b3.text=%s", message);
+    skin_cmd("p4b4.enabled=%d", ready && !learn_busy() ? 1 : 0);
+}
+
+static void skin_learn_request() {
+    if (learn_busy() || !g_control_armed || g_skin_on || !g_espnow_ready ||
+        WiFi.status() != WL_CONNECTED || g_espnow_dernier_recv_ms == 0 ||
+        millis() - g_espnow_dernier_recv_ms >= 6500UL) {
+        skin_learn_status();
+        return;
+    }
+    // Jeton aleatoire non nul : protege contre les anciens retours apres reboot.
+    uint32_t token = esp_random();
+    if (token == 0) token = 1;
+    g_learn_token = token;
+    g_learn_started_ms = millis();
+    g_learn_state = LEARN_PENDING;
+    uint8_t paquet[6] = {1,3,0,0,0,0};
+    memcpy(paquet+2, &token, sizeof(token));
+    // Une seule demande explicite, jamais reemission automatique d'un ordre
+    // de mouvement. Les retours d'etat sont reiteres sur le heartbeat normal.
+    esp_err_t err = esp_now_send(g_espnow_peer_mac, paquet, sizeof(paquet));
+    if (err != ESP_OK) g_learn_state = LEARN_UNKNOWN;
+    skin_learn_status();
+}
+
 static void skin_button(uint8_t id, bool active) {
     skin_cmd("p1b%u.bg_color=%s", (unsigned)id, active ? "#EEB348" : "#34485B");
     skin_cmd("p1b%u.text_color=%s", (unsigned)id, active ? "#172433" : "#F2F5FB");
@@ -557,8 +628,8 @@ static void skin_update_widgets(bool sync_values) {
         skin_cmd("p1b11.text=--");
         skin_cmd("p1b25.text=Commande inactive");
     } else if (!g_skin_on) {
-        skin_cmd("p1b11.text=Position %u", (unsigned)g_volet_fixe_position);
-        skin_cmd("p1b25.text=Fixe (arrêt)");
+        skin_cmd("p1b11.text=Fermeture");
+        skin_cmd("p1b25.text=Arrêt demandé");
     }
     if (mode_affiche == VOLET_FIXE) {
         if (g_skin_on) skin_cmd("p1b11.text=Position %u", (unsigned)g_volet_fixe_position);
@@ -627,8 +698,10 @@ static void update_dashboard_labels() {
         else
             lien = "ESP32 : sans retour";
     }
+    if (learn_busy()) lien = "Volet : apprentissage";
     skin_cmd("p1b30.text=%s", lien);
     skin_update_fan_value();
+    skin_learn_status();
 }
 
 // =====================================================================
@@ -790,8 +863,8 @@ void custom_every_5seconds() {
             skin_cmd("p1b11.text=--");
             skin_cmd("p1b25.text=Commande inactive");
         } else if (!g_skin_on) {
-            skin_cmd("p1b11.text=Position %u", (unsigned)g_volet_fixe_position);
-            skin_cmd("p1b25.text=Fixe (arrêt)");
+            skin_cmd("p1b11.text=Fermeture");
+            skin_cmd("p1b25.text=Arrêt demandé");
         } else {
             skin_cmd("p1b11.text=%s", g_volet_mode == VOLET_AUTO ? "Auto" : g_volet_mode == VOLET_SWING ? "Swing" : "Fixe");
             if (g_volet_mode == VOLET_FIXE) skin_cmd("p1b11.text=Position %u", (unsigned)g_volet_fixe_position);
@@ -889,6 +962,15 @@ void custom_topic_payload(const char* topic, const char* payload, uint8_t source
     if (strcmp(topic, "skin_fan_open") == 0) { skin_panel(1); return; }
     if (strcmp(topic, "skin_flap_open") == 0) { skin_panel(2); return; }
     if (strcmp(topic, "skin_close") == 0) { skin_panel(0); return; }
+    if (strcmp(topic, "skin_learn_open") == 0) {
+        skin_cmd("page 4");
+        skin_learn_status();
+        return;
+    }
+    if (strcmp(topic, "skin_learn_confirm") == 0) {
+        skin_learn_request();
+        return;
+    }
     if (strcmp(topic, "skin_power") == 0) {
         // Ignore les rebonds du tactile connus sur ce matériel.
         static uint32_t last = 0;
@@ -898,6 +980,10 @@ void custom_topic_payload(const char* topic, const char* payload, uint8_t source
         seen = true;
         last = now;
         if (bounce) return;
+        if (!g_skin_on && learn_busy()) {
+            skin_cmd("p1b30.text=Volet : apprentissage");
+            return;
+        }
         // OFF local reste possible sans Wi-Fi, mais n'est qu'une demande.
         // Marche ne s'arme pas tant que la radio n'est pas prête.
         if (!g_skin_on && (!g_espnow_ready || WiFi.status() != WL_CONNECTED)) {
