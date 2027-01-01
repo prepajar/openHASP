@@ -59,23 +59,12 @@
 // doute pour tous les tests futurs : le firmware réellement actif s'annonce
 // lui-même dès le boot, indépendamment de ce qu'on CROIT avoir flashé.
 static const char* FIRMWARE_VERSION =
-    "v43-skin-test1 - Interface Panlee / AUCUNE COMMANDE MOTEUR";
+    "v43-skin-live1 - Pilotage ESP-NOW / demarrage sans prise de commande";
 
-// MODE SIMULATION - premier test du "skin" openHASP sur le vrai panneau,
-// sans ESP32 secondaire ni liaison CAN branchés. Température/humidité
-// restent RÉELLES (capteur SHT20 déjà confirmé fonctionnel ci-dessous) ;
-// vitesse ventilo et programme de flux d'air sont des valeurs FICTIVES qui
-// varient toutes seules pour vérifier que l'écran affiche bien du contenu
-// dynamique. À retirer/remplacer par les vraies valeurs reçues en CAN une
-// fois l'ESP32 secondaire câblé (cf mémoire du projet).
-// =====================================================================
-#define SIMULATION_MODE 1
-// Variante de banc : les trames de commande ne sont volontairement jamais envoyées.
-// Ne pas utiliser cette variante en exploitation. Les actionneurs doivent être hors tension.
-
-// Skin test : page 1 = tableau de bord, arc p1b6, slider p1b70,
-// overlays p1b60 (ventilation) et p1b80 (volet). Page 2 = reset WiFi.
-// Page 3 = réglages / essais météo. Installer avec le pages.jsonl de ce ZIP.
+// V1.9 : sortie du test graphique. La commande réelle est autorisée
+// seulement après un appui volontaire sur Marche. Aucun envoi au boot.
+// La ventilation Auto n'est pas encore implémentée et reste indisponible.
+// Protocole secondaire v43 inchangé : 13 octets, modes volet 0/1/2.
 // --- Consigne utilisateur (stockée en NVS pour survivre à un reboot) ---
 static Preferences prefs;
 static float g_consigne = 20.0f;
@@ -88,14 +77,28 @@ static const float CONSIGNE_STEP = 0.5f;
 // vraie régulation une fois l'ESP32 secondaire/CAN câblé) ; "Manuel"/"Fixe"/
 // "Swing" = valeur imposée par l'utilisateur via les sélecteurs de la page 3.
 // Stockés en NVS comme la consigne, pour survivre à un reboot.
-static bool    g_vitesse_manuelle_active = false; // false=Auto, true=Manuel
-static float   g_vitesse_manuelle        = 50.0f; // % choisi en mode Manuel
+static bool    g_vitesse_manuelle_active = true; // false=Auto, true=Manuel
+static float   g_vitesse_manuelle        = 5.0f; // % choisi en mode Manuel
 static const float VITESSE_MANUELLE_STEP = 5.0f;
 static const float VITESSE_MANUELLE_MIN  = 5.0f; // Minimum du curseur UI, pas du PWM physique.
 static const float VITESSE_MANUELLE_MAX  = 100.0f;
 
+// Prise de commande explicite à chaque démarrage (état non persistant).
+static bool g_skin_on = false;
+static bool g_control_armed = false;
+static uint32_t g_control_armed_ms = 0;
+
+// % demandé au secondaire, pas la vitesse réelle ni son duty PWM.
+static uint8_t commande_vitesse_ventilateur() {
+    if (!g_control_armed || !g_skin_on || !g_vitesse_manuelle_active) return 0;
+    if (!isfinite(g_vitesse_manuelle) ||
+        g_vitesse_manuelle < VITESSE_MANUELLE_MIN ||
+        g_vitesse_manuelle > VITESSE_MANUELLE_MAX) return 0;
+    return (uint8_t)lroundf(g_vitesse_manuelle);
+}
+
 enum VoletMode : uint8_t { VOLET_AUTO = 0, VOLET_FIXE = 1, VOLET_SWING = 2 };
-static uint8_t g_volet_mode = VOLET_AUTO;
+static uint8_t g_volet_mode = VOLET_FIXE;
 
 // v42 - Position choisie en mode "Fixe" (1, 2 ou 3 - voir le nouveau
 // sélecteur p3b10 dans custom_state_subtopic() plus bas). Les 3 positions
@@ -103,12 +106,6 @@ static uint8_t g_volet_mode = VOLET_AUTO;
 // (comptes depuis la butée fermée, réglables sans reflash via la page web
 // de l'ESP32 secondaire). N'a aucun effet tant que g_volet_mode != VOLET_FIXE.
 static uint8_t g_volet_fixe_position = 1;
-
-// --- Valeurs simulées (mode simulation uniquement) ---
-static float   g_sim_vitesse = 0.0f;
-static uint8_t g_sim_prog_index = 0;
-static const char* SIM_PROGRAMMES[] = { "Horizontal", "Oscillant", "Vertical" };
-static const uint8_t SIM_PROGRAMMES_COUNT = 3;
 
 // =====================================================================
 // v34 - LIAISON ESP-NOW PANLEE <-> ESP32 SECONDAIRE (remplace le CAN, cf
@@ -165,6 +162,9 @@ struct __attribute__((packed)) EspNowCommande {
 
 // Message ESP32 secondaire -> Panlee (v34 : juste un accuse de reception
 // pour prouver le lien ; le vrai etat du volet viendra a l'etape 2).
+static_assert(sizeof(EspNowCommande) == 13, "Protocole secondaire v43 : commande de 13 octets");
+static_assert(sizeof(float) == 4 && sizeof(uint32_t) == 4, "Format ESP-NOW attendu");
+
 struct __attribute__((packed)) EspNowEtat {
     uint8_t  version;          // = 1
     uint8_t  type;             // 1 = etat
@@ -426,14 +426,32 @@ static void espnow_setup() {
 
     g_espnow_ready = true;
     g_espnow_next_send_ms = millis() + 2000;
-    Serial.printf("[ESPNOW] Pret (%s). 1er heartbeat dans 2s\n", g_espnow_chambre);
+    Serial.printf("[ESPNOW] Pret (%s). En attente de Marche\n", g_espnow_chambre);
 }
 
 static void espnow_send_commande() {
-    // SKIN TEST V1 : transmission inhibée en toutes circonstances.
-    // Ne pas se servir du bouton OFF simulé comme organe de sécurité.
-    // Cette variante doit être testée avec le secondaire/actionneurs hors tension.
-    return;
+    if (!g_espnow_ready || !g_control_armed || WiFi.status() != WL_CONNECTED) return;
+
+    EspNowCommande msg = {};
+    msg.version       = 1;
+    msg.type          = 0;
+    // Le secondaire ne connaît pas de mode arrêt volet. Sur OFF, demander
+    // la dernière position fixe mémorisée : cela sort du Swing, mais peut
+    // encore déplacer le volet. Pas de mode hors protocole ni de fermeture forcée.
+    msg.volet_mode    = g_skin_on && g_volet_mode <= VOLET_SWING ? g_volet_mode : (uint8_t)VOLET_FIXE;
+    msg.consigne      = g_consigne;
+    msg.compteur      = ++g_espnow_compteur_tx;
+    msg.position_fixe = (g_volet_fixe_position >= 1 && g_volet_fixe_position <= 3) ? g_volet_fixe_position : 1;
+    msg.vitesse_ventilateur = commande_vitesse_ventilateur();
+
+    esp_err_t err = esp_now_send(g_espnow_peer_mac, (const uint8_t*)&msg, sizeof(msg));
+    if (err != ESP_OK) {
+        Serial.printf("[ESPNOW] Echec esp_now_send() : %d\n", (int)err);
+    } else {
+        Serial.printf("[ESPNOW] TX commande : volet_mode=%u consigne=%.1f compteur=%lu position_fixe=%u vitesse_ventilateur=%u\n",
+                      (unsigned)msg.volet_mode, msg.consigne, (unsigned long)msg.compteur,
+                      (unsigned)msg.position_fixe, (unsigned)msg.vitesse_ventilateur);
+    }
 }
 
 
@@ -453,7 +471,9 @@ static void espnow_tick() {
     // Signal simple d'absence de lien : pas d'accuse recu depuis >10s alors
     // qu'on a deja recu au moins un paquet une fois.
     static bool alerte_deja_loggee = false;
-    if (g_espnow_dernier_recv_ms != 0 && (now - g_espnow_dernier_recv_ms) > 10000) {
+    if (g_control_armed &&
+        (g_espnow_dernier_recv_ms == 0 ? (now - g_control_armed_ms) > 10000UL :
+                                        (now - g_espnow_dernier_recv_ms) > 10000UL)) {
         if (!alerte_deja_loggee) {
             Serial.println(F("[ESPNOW] ALERTE : aucun accuse du secondaire depuis >10s - lien probablement coupe"));
             alerte_deja_loggee = true;
@@ -469,8 +489,7 @@ static void espnow_tick() {
 // injecter une commande "pXbY.attribut=valeur" depuis du code custom -
 // exactement comme si la commande arrivait par MQTT, mais 100% locale.
 // =====================================================================
-// --- Interface SKIN TEST V1 (page 1 et deux overlays) ---
-static bool g_skin_on = true;
+// --- Interface SKIN V1.8 / pilotage V1.9 (page 1 et deux overlays) ---
 static bool g_skin_sync = false;
 static bool g_skin_arc_drag = false;
 static bool g_skin_slider_drag = false;
@@ -478,7 +497,7 @@ static uint8_t g_skin_panel = 0; // 0=fermé, 1=ventilation, 2=volet
 static bool g_skin_cooling = false;
 static float g_skin_outdoor = 8.0f; // donnée de démonstration
 static float g_skin_consigne_saved = 19.0f;
-static float g_skin_speed_saved = 40.0f;
+static float g_skin_speed_saved = 5.0f;
 
 static void skin_cmd(const char* fmt, ...) {
     char buf[192];
@@ -502,43 +521,69 @@ static void skin_update_setpoint() {
 }
 
 static void skin_update_fan_value() {
-    float speed = g_skin_on ? (g_vitesse_manuelle_active ? g_vitesse_manuelle : g_sim_vitesse) : 0.0f;
-    if (!g_skin_on) {
+    unsigned speed = commande_vitesse_ventilateur();
+    if (!g_control_armed) {
+        skin_cmd("p1b9.text=-- %%");
+        skin_cmd("p1b22.text=Commande inactive");
+        skin_cmd("p1b69.text=-- %%");
+    } else if (!g_skin_on) {
         skin_cmd("p1b9.text=OFF");
+        skin_cmd("p1b22.text=Arrêt demandé");
+        skin_cmd("p1b69.text=0 %%");
     } else {
-        skin_cmd("p1b9.text=%.0f %%", speed);
+        skin_cmd("p1b9.text=%u %%", speed);
+        skin_cmd("p1b22.text=Manuel");
+        skin_cmd("p1b69.text=%u %%", speed);
     }
-    skin_cmd("p1b22.text=%s", g_vitesse_manuelle_active ? "Manuel" : "Auto");
-    skin_cmd("p1b69.text=%.0f %%", speed);
 }
 
 static void skin_update_widgets(bool sync_values) {
     skin_update_fan_value();
-    skin_button(65, !g_vitesse_manuelle_active);
-    skin_button(66, g_vitesse_manuelle_active);
+    // Auto ventilateur est réservé à la future régulation avec mode PAC fiable.
+    skin_button(65, false);
+    skin_cmd("p1b65.text=Auto (à venir)");
+    skin_cmd("p1b65.enabled=0");
+    skin_button(66, true);
+    skin_cmd("p1b67.text=Consigne de ventilation");
     skin_cmd("p1b70.enabled=%d", g_skin_on && g_vitesse_manuelle_active ? 1 : 0);
     if (sync_values && !g_skin_slider_drag)
         skin_cmd("p1b70.val=%d", (int)lroundf(g_vitesse_manuelle / 5.0f));
-    skin_button(85, g_volet_mode == VOLET_AUTO);
-    skin_button(86, g_volet_mode == VOLET_FIXE);
-    skin_button(87, g_volet_mode == VOLET_SWING);
-    if (g_volet_mode == VOLET_FIXE) {
+    const uint8_t mode_affiche = g_skin_on ? g_volet_mode : (uint8_t)VOLET_FIXE;
+    skin_button(85, mode_affiche == VOLET_AUTO);
+    skin_button(86, mode_affiche == VOLET_FIXE);
+    skin_button(87, mode_affiche == VOLET_SWING);
+    for (uint8_t id = 85; id <= 87; ++id) skin_cmd("p1b%u.enabled=%d", (unsigned)id, g_skin_on ? 1 : 0);
+    if (!g_control_armed) {
+        skin_cmd("p1b11.text=--");
+        skin_cmd("p1b25.text=Commande inactive");
+    } else if (!g_skin_on) {
         skin_cmd("p1b11.text=Position %u", (unsigned)g_volet_fixe_position);
-        skin_cmd("p1b25.text=Fixe");
+        skin_cmd("p1b25.text=Fixe (arrêt)");
+    }
+    if (mode_affiche == VOLET_FIXE) {
+        if (g_skin_on) skin_cmd("p1b11.text=Position %u", (unsigned)g_volet_fixe_position);
+        if (g_skin_on) skin_cmd("p1b25.text=Fixe");
         skin_cmd("p1b90.text=0%u", (unsigned)g_volet_fixe_position);
         skin_cmd("p1b91.text=Position");
         skin_cmd("p1b89.src=L:/volet%u.png", (unsigned)g_volet_fixe_position);
     } else {
-        skin_cmd("p1b11.text=%s", g_volet_mode == VOLET_AUTO ? "Auto" : "Swing");
-        skin_cmd("p1b25.text=Diffusion");
-        skin_cmd("p1b90.text=%s", g_volet_mode == VOLET_AUTO ? "AUTO" : "SWING");
-        skin_cmd("p1b91.text=%s", g_volet_mode == VOLET_AUTO ? "Automatique" : "Balayage");
+        if (g_skin_on) {
+            skin_cmd("p1b11.text=%s", mode_affiche == VOLET_AUTO ? "Auto" : "Swing");
+            skin_cmd("p1b25.text=Diffusion");
+        }
+        skin_cmd("p1b90.text=%s", mode_affiche == VOLET_AUTO ? "AUTO" : "SWING");
+        skin_cmd("p1b91.text=%s", mode_affiche == VOLET_AUTO ? "Automatique" : "Balayage");
         skin_cmd("p1b89.src=L:/volet2.png"); // illustration symbolique, pas une mesure
     }
+    if (!g_control_armed) {
+        skin_cmd("p1b90.text=--");
+        skin_cmd("p1b91.text=Non commandé");
+    }
     for (uint8_t i=0; i<3; ++i) {
-        skin_button(92+i, g_volet_mode == VOLET_FIXE && g_volet_fixe_position == i+1);
+        skin_button(92+i, mode_affiche == VOLET_FIXE && g_volet_fixe_position == i+1);
         // Masqués hors Fixe, comme dans l'ancienne interface.
-        skin_cmd("p1b%u.hidden=%d", (unsigned)(92+i), g_volet_mode == VOLET_FIXE ? 0 : 1);
+        skin_cmd("p1b%u.hidden=%d", (unsigned)(92+i), mode_affiche == VOLET_FIXE ? 0 : 1);
+        skin_cmd("p1b%u.enabled=%d", (unsigned)(92+i), g_skin_on ? 1 : 0);
     }
 }
 
@@ -570,8 +615,19 @@ static void update_dashboard_labels() {
     skin_cmd("p1b6.bg_color20=%s", accent);
     skin_cmd("p1b6.enabled=%d", g_skin_on ? 1 : 0);
     skin_cmd("p1b17.text_color=%s", accent);
-    skin_cmd("p1b17.text=%s", !g_skin_on ? "Arrêt" : (g_skin_cooling ? "Climatisation" : "Chauffage"));
+    // V1.7/V1.8 : ne pas déduire le mode PAC de la consigne locale.
+    skin_cmd("p1b17.hidden=1");
     skin_cmd("p1b29.text_color=%s", g_skin_on ? "#F2F5FB" : "#EF9090");
+    const char* lien = "Commande inactive";
+    if (g_control_armed) {
+        if (g_espnow_dernier_recv_ms != 0 && (millis() - g_espnow_dernier_recv_ms) < 6500UL)
+            lien = "ESP32 : liaison OK";
+        else if ((millis() - g_control_armed_ms) < 6500UL)
+            lien = "ESP32 : attente";
+        else
+            lien = "ESP32 : sans retour";
+    }
+    skin_cmd("p1b30.text=%s", lien);
     skin_update_fan_value();
 }
 
@@ -616,19 +672,22 @@ void custom_setup() {
 
     // Consigne : rechargée depuis la NVS (survit à un reboot/reflash tant
     // que la partition NVS n'est pas effacée), sinon valeur par défaut 20°C.
-    prefs.begin("daikin_skin", false); // espace de test séparé, ne modifie pas daikin
+    prefs.begin("daikin_skin", false); // conserve les consignes du nouveau skin
     g_consigne                = prefs.getFloat("consigne", 19.0f);
-    g_vitesse_manuelle_active = prefs.getBool("vit_man_on", true);
-    g_vitesse_manuelle        = prefs.getFloat("vit_man_val", 40.0f);
-    g_volet_mode              = prefs.getUChar("volet_mode", VOLET_FIXE);
+    // Démarrage conservateur pour les essais : pas de reprise d'une vitesse
+    // éventuellement laissée à 100 % pendant la simulation.
+    g_vitesse_manuelle_active = true;
+    g_vitesse_manuelle        = VITESSE_MANUELLE_MIN;
+    g_volet_mode              = VOLET_FIXE;
     g_volet_fixe_position     = prefs.getUChar("volet_fixe_pos", 1);
     if (!isfinite(g_consigne) || g_consigne < CONSIGNE_MIN || g_consigne > CONSIGNE_MAX) g_consigne = 19.0f;
-    if (!isfinite(g_vitesse_manuelle) || g_vitesse_manuelle < VITESSE_MANUELLE_MIN || g_vitesse_manuelle > VITESSE_MANUELLE_MAX) g_vitesse_manuelle = 40.0f;
+    if (!isfinite(g_vitesse_manuelle) || g_vitesse_manuelle < VITESSE_MANUELLE_MIN || g_vitesse_manuelle > VITESSE_MANUELLE_MAX) g_vitesse_manuelle = VITESSE_MANUELLE_MIN;
     if (g_volet_mode > VOLET_SWING) g_volet_mode = VOLET_FIXE;
     if (g_volet_fixe_position < 1 || g_volet_fixe_position > 3) g_volet_fixe_position = 1;
     g_skin_consigne_saved = g_consigne;
     g_skin_speed_saved = g_vitesse_manuelle;
-    g_skin_on = prefs.getBool("skin_on", true);
+    g_control_armed = false;
+    g_skin_on = false;
     skin_panel(0);
 
     // Premier affichage du dashboard au boot (la sonde ambiance D1 mini
@@ -709,7 +768,7 @@ void custom_every_second() {
 // l'écran/le tactile) - ne doit JAMAIS bloquer. Ne fait plus aucun accès
 // I2C direct (v37, SHT20 retiré) : elle se contente de publier l'état déjà
 // reçu de la sonde ambiance déportée (ESP-NOW, voir espnow_handle_packet())
-// et de faire avancer les valeurs simulées.
+// et de mettre à jour les consignes affichées.
 void custom_every_5seconds() {
     // v37 : publie la température/humidité ambiance (sonde D1 mini/SHT31)
     // uniquement si une donnée a été reçue il y a moins de 5 minutes -
@@ -723,26 +782,21 @@ void custom_every_5seconds() {
         dispatch_state_subtopic("humidite", pubbuf);
     }
 
-#if SIMULATION_MODE
-    // Vitesse ventilo simulée : oscille doucement entre 20% et 80% (onde
-    // sinus lente sur millis(), rien à voir avec un vrai capteur/moteur).
-    float phase = (float)(millis() % 60000) / 60000.0f * 2.0f * (float)PI;
-    g_sim_vitesse = 50.0f + 30.0f * sinf(phase);
 
-    // Programme de flux d'air simulé : change toutes les ~10s pour bien
-    // voir le label bouger pendant le test.
-    static uint32_t last_prog_change = 0;
-    if (millis() - last_prog_change > 10000) {
-        g_sim_prog_index = (g_sim_prog_index + 1) % SIM_PROGRAMMES_COUNT;
-        last_prog_change = millis();
-    }
-#endif
 
     update_dashboard_labels();
     if (g_skin_panel == 0) {
-        skin_cmd("p1b11.text=%s", g_volet_mode == VOLET_AUTO ? "Auto" : g_volet_mode == VOLET_SWING ? "Swing" : "Fixe");
-        if (g_volet_mode == VOLET_FIXE) skin_cmd("p1b11.text=Position %u", (unsigned)g_volet_fixe_position);
-        skin_cmd("p1b25.text=%s", g_volet_mode == VOLET_FIXE ? "Fixe" : "Diffusion");
+        if (!g_control_armed) {
+            skin_cmd("p1b11.text=--");
+            skin_cmd("p1b25.text=Commande inactive");
+        } else if (!g_skin_on) {
+            skin_cmd("p1b11.text=Position %u", (unsigned)g_volet_fixe_position);
+            skin_cmd("p1b25.text=Fixe (arrêt)");
+        } else {
+            skin_cmd("p1b11.text=%s", g_volet_mode == VOLET_AUTO ? "Auto" : g_volet_mode == VOLET_SWING ? "Swing" : "Fixe");
+            if (g_volet_mode == VOLET_FIXE) skin_cmd("p1b11.text=Position %u", (unsigned)g_volet_fixe_position);
+            skin_cmd("p1b25.text=%s", g_volet_mode == VOLET_FIXE ? "Fixe" : "Diffusion");
+        }
     }
 }
 
@@ -791,6 +845,10 @@ void custom_state_subtopic(const char* subtopic, const char* payload) {
     if (!up && strcmp(event, "changed") != 0) return;
     if (!doc["val"].is<int>()) return;
     int val = doc["val"].as<int>();
+    // Sur relâchement, transmettre la dernière consigne sans attendre 2 s.
+    if (up && ((arc && val >= 10 && val <= 60) || (slider && val >= 1 && val <= 20))) {
+        g_espnow_next_send_ms = millis();
+    }
     if (arc) {
         if (val < 10 || val > 60) return;
         g_consigne = val / 2.0f; // entier 10..60 -> 5.0..30.0°C
@@ -840,15 +898,28 @@ void custom_topic_payload(const char* topic, const char* payload, uint8_t source
         seen = true;
         last = now;
         if (bounce) return;
+        // OFF local reste possible sans Wi-Fi, mais n'est qu'une demande.
+        // Marche ne s'arme pas tant que la radio n'est pas prête.
+        if (!g_skin_on && (!g_espnow_ready || WiFi.status() != WL_CONNECTED)) {
+            skin_cmd("p1b30.text=Attente Wi-Fi");
+            Serial.println(F("[ESPNOW] Marche refusee : radio non prete"));
+            return;
+        }
+        if (!g_control_armed) {
+            g_control_armed = true;
+            g_control_armed_ms = now;
+            Serial.println(F("[ESPNOW] Prise de commande explicite Panlee"));
+        }
         g_skin_on = !g_skin_on;
-        prefs.putBool("skin_on", g_skin_on);
+        g_espnow_next_send_ms = now;
+        Serial.printf("[ESPNOW] %s demande\n", g_skin_on ? "MARCHE" : "ARRET");
         skin_panel(0);
         update_dashboard_labels();
         return;
     }
     if (strcmp(topic, "skin_weather") == 0) {
         // Liste blanche. Fonction locale de test, compatible ultérieurement avec MQTT.
-        const char* states[] = {"sunny","clear-night","cloudy","rainy","fog","snowy","lightning"};
+        const char* states[] = {"sunny","clear-night","cloudy","rainy","fog","snowy","lightning","windy"};
         for (const char* state : states) {
             if (strcmp(payload,state)==0) {
                 skin_cmd("p1b14.src=L:/meteo_%s.png", state);
@@ -879,15 +950,13 @@ void custom_topic_payload(const char* topic, const char* payload, uint8_t source
         return;
     }
     if (g_skin_panel == 1 && (strcmp(topic,"skin_fan_auto")==0 || strcmp(topic,"skin_fan_manual")==0)) {
-        bool manual = strcmp(topic,"skin_fan_manual")==0;
-        if (manual != g_vitesse_manuelle_active) {
-            g_vitesse_manuelle_active = manual;
-            prefs.putBool("vit_man_on",manual);
-        }
+        // Pas de régulation Auto tant que le mode PAC et la logique de
+        // demande de chaud/froid ne sont pas validés. Jamais de vitesse fictive.
+        g_vitesse_manuelle_active = true;
         skin_update_widgets(true);
         return;
     }
-    if (g_skin_panel == 2) {
+    if (g_skin_panel == 2 && g_skin_on) {
         int mode=-1, position=-1;
         if (strcmp(topic,"skin_flap_auto")==0) mode=VOLET_AUTO;
         else if (strcmp(topic,"skin_flap_fixe")==0) mode=VOLET_FIXE;
@@ -899,6 +968,7 @@ void custom_topic_payload(const char* topic, const char* payload, uint8_t source
             if (g_volet_mode != (uint8_t)mode) {
                 g_volet_mode = (uint8_t)mode;
                 prefs.putUChar("volet_mode",g_volet_mode);
+                g_espnow_next_send_ms = millis();
             }
             skin_update_widgets(true);
             return;
@@ -907,6 +977,7 @@ void custom_topic_payload(const char* topic, const char* payload, uint8_t source
             if (g_volet_fixe_position != (uint8_t)position) {
                 g_volet_fixe_position = (uint8_t)position;
                 prefs.putUChar("volet_fixe_pos",g_volet_fixe_position);
+                g_espnow_next_send_ms = millis();
             }
             skin_update_widgets(true);
             return;
